@@ -21,8 +21,8 @@ const storage = multer.diskStorage({
 
 const fileFilter = (req, file, cb) => {
   const ext = path.extname(file.originalname).toLowerCase();
-  // Allow bundle, jsbundle, zip, tar, gz, apk, json, js
-  const allowedExts = ['.bundle', '.jsbundle', '.zip', '.tar', '.gz', '.apk', '.json', '.js', '.bin'];
+  // Allow hbc, bundle, jsbundle, zip, tar, gz, apk, json, js
+  const allowedExts = ['.hbc', '.bundle', '.jsbundle', '.zip', '.tar', '.gz', '.apk', '.json', '.js', '.bin'];
   if (allowedExts.includes(ext) || file.mimetype.includes('octet-stream') || file.mimetype.includes('zip') || file.mimetype.includes('android')) {
     return cb(null, true);
   }
