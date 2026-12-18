@@ -542,6 +542,17 @@ router.get('/:id/standings', async (req, res, next) => {
   }
 });
 
+// 13.1. GET /api/tournaments/:id/overview-summary - Authoritative Real-Time Overview Totals & Podium
+router.get('/:id/overview-summary', async (req, res, next) => {
+  try {
+    res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    const data = await tournamentService.getTournamentOverviewSummary(req.params.id);
+    res.json({ success: true, data });
+  } catch (error) {
+    next(error);
+  }
+});
+
 // 13a. POST /api/tournaments/:id/standings/freeze - Freeze or Unfreeze tournament standings
 router.post('/:id/standings/freeze', authenticateUser, authorizeTournamentOrganizer, async (req, res, next) => {
   try {

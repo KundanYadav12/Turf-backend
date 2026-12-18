@@ -205,6 +205,11 @@ const getTournamentByPublicId = async (publicId) => {
   } catch {}
 
   const scoringMode = parsedSportConfig?.scoringMode || 'RALLY';
+  const { getDefaultStagesForFormat } = require('../utils/tournamentStages');
+  const resolvedStages =
+    Array.isArray(parsedSportConfig?.stages) && parsedSportConfig.stages.length > 0
+      ? parsedSportConfig.stages
+      : getDefaultStagesForFormat(t.format, t.max_teams, t.groups_count || 2);
 
   return {
     id: t.uuid,
@@ -251,6 +256,7 @@ const getTournamentByPublicId = async (publicId) => {
     rosterSize: t.roster_size || 12,
     groupsCount: t.groups_count || 2,
     sportConfig: parsedSportConfig,
+    stages: resolvedStages,
     sport: {
       name: t.sport_name,
       slug: t.sport_slug
@@ -1227,6 +1233,7 @@ const createTournament = async ({
   rosterSize = 12,
   groupsCount = 2,
   sportConfig = null,
+  stages = null,
   user
 }) => {
   const crypto = require('crypto');
@@ -1369,6 +1376,20 @@ const createTournament = async ({
       ? Boolean(sportConfig.goldenPointEnabled)
       : true;
   }
+  const { getDefaultStagesForFormat, validateStages } = require('../utils/tournamentStages');
+  let parsedStagesInput = stages;
+  if (typeof stages === 'string') {
+    try { parsedStagesInput = JSON.parse(stages); } catch { parsedStagesInput = null; }
+  }
+  const finalStages =
+    Array.isArray(parsedStagesInput) && parsedStagesInput.length > 0
+      ? parsedStagesInput
+      : getDefaultStagesForFormat(resolvedFormat, parsedMaxTeams, parsedGroupsCount);
+  const stageCheck = validateStages(finalStages, { maxTeams: parsedMaxTeams, numGroups: parsedGroupsCount });
+  if (!stageCheck.valid) {
+    throw { statusCode: 400, message: stageCheck.errors[0] || 'Invalid tournament stage configuration.' };
+  }
+  resolvedSportConfig.stages = finalStages;
 
   // 13. Persistence
   await db.query(
@@ -1464,7 +1485,8 @@ const updateTournament = async (idOrUuid, updates = {}, user) => {
     maxScore,
     rosterSize,
     groupsCount,
-    sportConfig
+    sportConfig,
+    stages
   } = updates;
 
   const setClauses = [];
@@ -1692,6 +1714,31 @@ const updateTournament = async (idOrUuid, updates = {}, user) => {
     const gCount = Math.max(1, parseInt(groupsCount, 10) || 2);
     setClauses.push('groups_count = ?');
     params.push(gCount);
+  }
+  let parsedUpdateStages = stages;
+  if (typeof stages === 'string') {
+    try { parsedUpdateStages = JSON.parse(stages); } catch { parsedUpdateStages = null; }
+  }
+  if (Array.isArray(parsedUpdateStages) && parsedUpdateStages.length > 0) {
+    const tStatus = String(tournament.status || '').toUpperCase();
+    if (tStatus !== 'LIVE' && tStatus !== 'COMPLETED') {
+      const { validateStages } = require('../utils/tournamentStages');
+      const cap = maxTeams !== undefined ? parseInt(maxTeams, 10) : tournament.max_teams;
+      const gCnt = groupsCount !== undefined ? parseInt(groupsCount, 10) : (tournament.groups_count || 2);
+      const check = validateStages(parsedUpdateStages, { maxTeams: cap || 16, numGroups: gCnt || 2 });
+      if (!check.valid) {
+        throw { statusCode: 400, message: check.errors[0] || 'Invalid tournament stage configuration.' };
+      }
+      let currentConfig = {};
+      try {
+        currentConfig = typeof tournament.sport_config === 'string'
+          ? JSON.parse(tournament.sport_config)
+          : (tournament.sport_config || {});
+      } catch (_) {}
+      currentConfig.stages = parsedUpdateStages;
+      setClauses.push('sport_config = ?');
+      params.push(JSON.stringify(currentConfig));
+    }
   }
 
   // 16. Execute Database Update
@@ -2244,6 +2291,125 @@ const deleteTournament = async ({ tournamentId, user, force = false }) => {
   };
 };
 
+async function getTournamentOverviewSummary(tournamentPublicId) {
+  const t = await resolveTournamentStrict(tournamentPublicId);
+
+  const [teamRows, playerRows, matchRows] = await Promise.all([
+    db.query(
+      'SELECT COUNT(DISTINCT team_id) as cnt FROM tournament_teams WHERE tournament_id = ?',
+      [t.id]
+    ),
+    db.query(
+      `SELECT COUNT(DISTINCT COALESCE(CAST(m.user_id AS CHAR), CONCAT(m.team_id, ':', LOWER(TRIM(m.player_name))))) as cnt
+       FROM tournament_teams tt
+       JOIN team_members m ON tt.team_id = m.team_id
+       WHERE tt.tournament_id = ? AND m.deleted_at IS NULL`,
+      [t.id]
+    ),
+    db.query(
+      `SELECT m.id, m.category, m.status, m.team_a_id, m.team_b_id,
+              m.team_a_score, m.team_b_score, m.winner_team_id, m.live_score_summary,
+              ta.name as team_a_name, tb.name as team_b_name
+       FROM tournament_matches m
+       LEFT JOIN teams ta ON m.team_a_id = ta.id
+       LEFT JOIN teams tb ON m.team_b_id = tb.id
+       WHERE m.tournament_id = ? AND COALESCE(m.status, '') <> 'CANCELLED'`,
+      [t.id]
+    )
+  ]);
+
+  const totalTeams = Number(teamRows?.[0]?.cnt || 0);
+  const totalPlayers = Number(playerRows?.[0]?.cnt || 0);
+  const matches = matchRows || [];
+  const totalMatches = matches.length;
+
+  let totalPoints = 0;
+  for (const m of matches) {
+    const sA = Number(m.team_a_score ?? 0);
+    const sB = Number(m.team_b_score ?? 0);
+    if (sA > 0 || sB > 0) {
+      totalPoints += sA + sB;
+    } else if (m.live_score_summary) {
+      const pair = String(m.live_score_summary).match(/(\d+)\s*[-:]\s*(\d+)/);
+      if (pair) {
+        totalPoints += (parseInt(pair[1], 10) || 0) + (parseInt(pair[2], 10) || 0);
+      }
+    }
+  }
+
+  const playersPerTeam = totalTeams > 0 ? Number((totalPlayers / totalTeams).toFixed(1)) : 0;
+  const pointsPerMatch = totalMatches > 0 ? Number((totalPoints / totalMatches).toFixed(1)) : 0;
+  const pointsPerPlayer = totalPlayers > 0 ? Number((totalPoints / totalPlayers).toFixed(1)) : 0;
+
+  const isCompleted = String(t.status || '').toUpperCase() === 'COMPLETED';
+  const finalMatch = matches.find((m) => {
+    const cat = String(m.category || '').toLowerCase();
+    const isFinal = cat.includes('final') && !cat.includes('semi') && !cat.includes('quarter');
+    return isFinal && ['COMPLETED', 'FINISHED'].includes(String(m.status || '').toUpperCase());
+  });
+
+  let championName = null;
+  let runnerUpName = null;
+
+  if (finalMatch) {
+    const winId = finalMatch.winner_team_id
+      ? Number(finalMatch.winner_team_id)
+      : Number(finalMatch.team_a_score) > Number(finalMatch.team_b_score)
+      ? Number(finalMatch.team_a_id)
+      : Number(finalMatch.team_b_score) > Number(finalMatch.team_a_score)
+      ? Number(finalMatch.team_b_id)
+      : null;
+    if (winId === Number(finalMatch.team_a_id)) {
+      championName = finalMatch.team_a_name;
+      runnerUpName = finalMatch.team_b_name;
+    } else if (winId === Number(finalMatch.team_b_id)) {
+      championName = finalMatch.team_b_name;
+      runnerUpName = finalMatch.team_a_name;
+    }
+  }
+
+  if (isCompleted && (!championName || !runnerUpName)) {
+    try {
+      const tournamentEngineService = require('./tournamentEngineService');
+      const standData = await tournamentEngineService.getTournamentStandings(t.id);
+      const groupsMap = standData?.groups || standData?.standings || {};
+      const flat = Object.keys(groupsMap)
+        .sort()
+        .flatMap((g) => (Array.isArray(groupsMap[g]) ? groupsMap[g] : []))
+        .sort((a, b) => Number(b.points || 0) - Number(a.points || 0));
+      if (!championName && flat[0]) championName = flat[0].teamName || flat[0].name || null;
+      if (!runnerUpName && flat[1]) runnerUpName = flat[1].teamName || flat[1].name || null;
+    } catch (e) {}
+  }
+
+  let topScorer = null;
+  try {
+    const statisticsAwardsService = require('./statisticsAwardsService');
+    const lb = await statisticsAwardsService.getTournamentPlayerLeaderboard(t.uuid || t.id, { page: 1, limit: 1 });
+    const first = lb?.leaderboard?.[0];
+    if (first && Number(first.totalPoints ?? first.points ?? 0) > 0) {
+      topScorer = first;
+    }
+  } catch (e) {}
+
+  return {
+    tournamentId: t.uuid || String(t.id),
+    tournamentName: t.name,
+    status: t.status,
+    totalTeams,
+    totalPlayers,
+    totalMatches,
+    totalPoints,
+    playersPerTeam,
+    pointsPerMatch,
+    pointsPerPlayer,
+    championName,
+    runnerUpName,
+    topScorer,
+    updatedAt: new Date().toISOString()
+  };
+}
+
 module.exports = {
   resolveTournamentStrict,
   getTournamentsPaginated,
@@ -2265,5 +2431,6 @@ module.exports = {
   bulkUpdateTournamentMatchesDisplay,
   updateTournamentCourtColor,
   getTournamentDeleteImpact,
-  deleteTournament
+  deleteTournament,
+  getTournamentOverviewSummary
 };

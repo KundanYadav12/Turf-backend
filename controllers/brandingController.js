@@ -32,7 +32,7 @@ async function getAdminBranding(req, res, next) {
  */
 async function updateBranding(req, res, next) {
   try {
-    const { appName, appTagline, removeLogo, removeFavicon, contactEmail } = req.body;
+    const { appName, appTagline, removeLogo, removeFavicon, contactEmail, splashAnimation } = req.body;
     const logoFile = req.files?.logo?.[0] || null;
     const faviconFile = req.files?.favicon?.[0] || null;
 
@@ -44,6 +44,7 @@ async function updateBranding(req, res, next) {
       removeLogo,
       removeFavicon,
       contactEmail,
+      splashAnimation,
       user: req.user,
       ipAddress: req.ip || req.headers['x-forwarded-for'] || null
     });

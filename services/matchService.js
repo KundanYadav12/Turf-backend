@@ -424,10 +424,85 @@ const getAllLiveMatches = async ({ tournamentId = null, sport = null, limit = 10
   });
 };
 
+async function abandonMatch(matchPublicId, user, reason = '') {
+  const rows = await db.query(
+    `SELECT tm.id, tm.uuid as public_id, tm.status, tm.tournament_id,
+            t.uuid as tournament_public_id, t.organizer_id, t.created_by
+     FROM tournament_matches tm
+     JOIN tournaments t ON tm.tournament_id = t.id
+     WHERE tm.uuid = ? OR tm.id = ?
+     LIMIT 1`,
+    [matchPublicId, isNaN(matchPublicId) ? -1 : parseInt(matchPublicId, 10)]
+  );
+
+  if (!rows || rows.length === 0) {
+    throw { statusCode: 404, message: 'Match not found.' };
+  }
+
+  const m = rows[0];
+  const role = String(user?.role || '').toUpperCase();
+  const isAdmin = role === 'ADMIN' || role === 'SUPER_ADMIN';
+  const isCreator =
+    (m.organizer_id && Number(m.organizer_id) === Number(user?.id)) ||
+    (m.created_by && Number(m.created_by) === Number(user?.id));
+
+  if (!isAdmin && !isCreator) {
+    throw { statusCode: 403, message: 'Only the tournament creator or Superadmin can abandon a match.' };
+  }
+
+  const currentStatus = String(m.status || '').toUpperCase();
+  if (currentStatus === 'COMPLETED') {
+    throw { statusCode: 400, message: 'Completed matches cannot be abandoned.' };
+  }
+
+  const cleanReason = String(reason || '').trim().slice(0, 160) || 'Match Abandoned (0 - 0)';
+
+  await db.query(
+    `UPDATE tournament_matches
+     SET status = 'ABANDONED',
+         team_a_score = 0,
+         team_b_score = 0,
+         live_score_summary = '0 - 0',
+         live_subtext = ?,
+         result_summary = ?,
+         winner_team_id = NULL,
+         updated_at = NOW()
+     WHERE id = ?`,
+    [cleanReason, cleanReason, m.id]
+  );
+
+  try {
+    const io = getIO();
+    if (io) {
+      const payload = {
+        matchId: m.public_id || m.id,
+        status: 'ABANDONED',
+        liveScoreSummary: '0 - 0',
+        liveSubtext: cleanReason,
+        resultSummary: cleanReason
+      };
+      io.to(`match:${m.public_id}`).emit('match:statusUpdated', payload);
+      io.to(`match:${m.id}`).emit('match:statusUpdated', payload);
+      if (m.tournament_public_id) {
+        io.to(`tournament:${m.tournament_public_id}`).emit('tournament:matchUpdated', payload);
+      }
+      io.to(`tournament:${m.tournament_id}`).emit('tournament:matchUpdated', payload);
+    }
+  } catch (e) {}
+
+  return {
+    matchId: m.public_id || m.id,
+    status: 'ABANDONED',
+    liveScoreSummary: '0 - 0',
+    resultSummary: cleanReason
+  };
+}
+
 module.exports = {
   getMatchByPublicId,
   getMatchEventsPaginated,
   recordScoreEvent,
-  getAllLiveMatches
+  getAllLiveMatches,
+  abandonMatch
 };
 

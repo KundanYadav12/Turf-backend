@@ -139,6 +139,10 @@ app.use('/api/chat', chatRoutes);
 const brandingController = require('./controllers/brandingController');
 app.get('/api/branding', brandingController.getPublicBranding);
 
+// Public Active Splash Theme
+const splashThemeController = require('./controllers/splashThemeController');
+app.get('/api/splash-themes/active', splashThemeController.getPublicActiveTheme);
+
 
 // 404 Route Handler
 app.use((req, res) => {

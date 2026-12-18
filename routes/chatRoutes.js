@@ -35,6 +35,7 @@ router.patch('/conversations/:id/members/:targetUserId/role', chatController.upd
 router.get('/conversations/:id/messages', chatController.getMessages);
 router.post('/conversations/:id/messages', upload.array('attachments', 10), chatController.sendMessage);
 router.post('/conversations/:id/read', chatController.markAsRead);
+router.post('/conversations/:id/ack', chatController.acknowledgeMessages);
 
 // Message actions (edit & delete)
 router.patch('/messages/:messageId', chatController.editMessage);

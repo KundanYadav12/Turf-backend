@@ -779,4 +779,18 @@ router.post('/:id/track-player-points', authenticateUser, requireScorerForMatch,
 router.post('/:id/pickleball/track-player-points', authenticateUser, requireScorerForMatch, handleToggleTrackPlayerPoints);
 router.post('/:id/badminton/track-player-points', authenticateUser, requireScorerForMatch, handleToggleTrackPlayerPoints);
 
+// 31. POST /api/matches/:id/abandon - Abandon match at 0/0 (Tournament Creator or Superadmin only)
+router.post('/:id/abandon', authenticateUser, async (req, res, next) => {
+  try {
+    const result = await matchService.abandonMatch(req.params.id, req.user, req.body?.reason);
+    res.json({
+      success: true,
+      message: 'Match abandoned at 0 - 0.',
+      data: result
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
 module.exports = router;

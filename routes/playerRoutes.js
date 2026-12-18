@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const statisticsAwardsService = require('../services/statisticsAwardsService');
+const playerHistoryService = require('../services/playerHistoryService');
 const { authenticateUser, optionalAuthenticateUser } = require('../middleware/authMiddleware');
 
 // 1. GET /api/players/search - Search Players by name, sport, city, or role
@@ -29,11 +30,45 @@ router.get('/', async (req, res, next) => {
   }
 });
 
-// 3. GET /api/players/:id/history - Chronological Match-by-Match Performance History
-router.get('/:id/history', async (req, res, next) => {
+// 3. GET /api/players/:id/history - Chronological Match-by-Match Performance History (Paginated + Privacy)
+router.get('/:id/history', optionalAuthenticateUser, async (req, res, next) => {
   try {
-    const history = await statisticsAwardsService.getPlayerMatchHistory(req.params.id, req.query.sport);
-    res.json({ success: true, data: history });
+    const data = await playerHistoryService.getPlayerHistoryOverview(req.params.id, req.user, req.query);
+    res.json({ success: true, data });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// 3b. GET /api/players/:id/stats - Player Summary Stats
+router.get('/:id/stats', optionalAuthenticateUser, async (req, res, next) => {
+  try {
+    const data = await playerHistoryService.getPlayerHistoryOverview(req.params.id, req.user, req.query);
+    res.json({ success: true, data: data.stats });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// 3c. GET /api/players/:id/highlights - Player Career Highlights
+router.get('/:id/highlights', optionalAuthenticateUser, async (req, res, next) => {
+  try {
+    const data = await playerHistoryService.getPlayerHistoryOverview(req.params.id, req.user, req.query);
+    res.json({ success: true, data: data.highlights });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// 3d. PUT /api/players/:id/history-privacy - Update Match History Privacy
+router.put('/:id/history-privacy', authenticateUser, async (req, res, next) => {
+  try {
+    const result = await playerHistoryService.updateHistoryPrivacy(
+      req.params.id,
+      req.body?.privacySetting,
+      req.user
+    );
+    res.json({ success: true, message: 'Match history privacy updated.', data: result });
   } catch (error) {
     next(error);
   }
