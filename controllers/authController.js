@@ -5,6 +5,7 @@ const db = require('../config/database');
 const { normalizeUsername, checkUsernameAvailability } = require('../services/usernameService');
 const { sendWelcomeEmail, sendPasswordResetEmail } = require('../services/emailService');
 const { APP_URL } = require('../config/siteConfig');
+const { getJwtSecret } = require('../config/jwtConfig');
 
 const register = async (req, res, next) => {
   try {
@@ -68,7 +69,7 @@ const register = async (req, res, next) => {
     await db.query('INSERT INTO user_roles (user_id, role_id) VALUES (?, ?)', [userId, roleId]);
 
     // Generate JWT Token
-    const secret = process.env.JWT_SECRET || 'super_secret_sports_booking_jwt_key_2026_safe';
+    const secret = getJwtSecret();
     const token = jwt.sign(
       { id: userId, email, username: targetUsername, role: targetRole, full_name: fullName },
       secret,
@@ -160,7 +161,7 @@ const login = async (req, res, next) => {
     }
 
     // Generate JWT Token
-    const secret = process.env.JWT_SECRET || 'super_secret_sports_booking_jwt_key_2026_safe';
+    const secret = getJwtSecret();
     const token = jwt.sign(
       { id: user.id, email: user.email, role: user.role, full_name: user.full_name },
       secret,

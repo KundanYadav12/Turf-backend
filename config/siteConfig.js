@@ -29,6 +29,9 @@ const PORT = parseInt(process.env.PORT || '5008', 10);
 const parseOrigins = () => {
   const defaults = [
     APP_URL,
+    'https://scoremandi.com',
+    'https://www.scoremandi.com',
+    'http://scoremandi.com',
     'https://playzo.duckdns.org',
     'http://playzo.duckdns.org',
     'http://localhost:3000',

@@ -2387,8 +2387,13 @@ async function getTournamentOverviewSummary(tournamentPublicId) {
     const statisticsAwardsService = require('./statisticsAwardsService');
     const lb = await statisticsAwardsService.getTournamentPlayerLeaderboard(t.uuid || t.id, { page: 1, limit: 1 });
     const first = lb?.leaderboard?.[0];
-    if (first && Number(first.totalPoints ?? first.points ?? 0) > 0) {
-      topScorer = first;
+    const topPts = Number(first?.pointsScored ?? first?.totalPoints ?? first?.points ?? 0);
+    if (first && topPts > 0) {
+      topScorer = {
+        ...first,
+        pointsScored: topPts,
+        totalPoints: topPts
+      };
     }
   } catch (e) {}
 

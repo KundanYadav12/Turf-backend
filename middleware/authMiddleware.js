@@ -1,5 +1,6 @@
 const jwt = require('jsonwebtoken');
 const db = require('../config/database');
+const { getJwtSecret } = require('../config/jwtConfig');
 
 /**
  * Universal token extractor supporting headers, cookies, and query params
@@ -53,7 +54,7 @@ const authenticateUser = async (req, res, next) => {
       });
     }
 
-    const secret = process.env.JWT_SECRET || 'super_secret_sports_booking_jwt_key_2026_safe';
+    const secret = getJwtSecret();
     let decoded;
 
     try {
@@ -117,7 +118,7 @@ const optionalAuthenticateUser = (req, res, next) => {
   try {
     const token = extractToken(req);
     if (token) {
-      const secret = process.env.JWT_SECRET || 'super_secret_sports_booking_jwt_key_2026_safe';
+      const secret = getJwtSecret();
       const decoded = jwt.verify(token, secret);
       req.user = decoded;
     }
