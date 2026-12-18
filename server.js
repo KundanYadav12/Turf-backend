@@ -32,11 +32,18 @@ const imageRoutes = require('./routes/imageRoutes');
 const chatRoutes = require('./routes/chatRoutes');
 const chatService = require('./services/chatService');
 const errorHandler = require('./middleware/errorHandler');
+const { apiRateLimiter } = require('./middleware/rateLimitMiddleware');
+const { getJwtSecret } = require('./config/jwtConfig');
 const { verifyConnection: verifyEmailConnection } = require('./services/emailService');
 
 const { APP_URL, API_PUBLIC_URL, PORT: CONFIG_PORT, TRUSTED_ORIGINS } = require('./config/siteConfig');
 
+// Fail fast in production if JWT_SECRET is missing or weak
+getJwtSecret();
+
 const app = express();
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
 const server = http.createServer(app);
 
 // Prepend listener on HTTP server so Socket.IO / Engine.IO accepts requests
@@ -56,11 +63,22 @@ server.prependListener('upgrade', (req, socket, head) => {
 const io = initSocket(server);
 const PORT = process.env.PORT || CONFIG_PORT || 5008;
 
-// Enable CORS and JSON parsing with increased body limits for stadium ads and media uploads
+// Enable CORS with trusted origin enforcement
+const isDevOrigin = (origin) =>
+  /^https?:\/\/(localhost|127\.0\.0\.1|10\.0\.2\.2|192\.168\.\d+\.\d+)(:\d+)?$/i.test(origin);
+
 const corsOptions = {
   origin: (origin, callback) => {
-    // Dynamically allow all incoming trusted and configured domains
-    return callback(null, true);
+    // Allow mobile native apps / server-to-server requests (no Origin header)
+    if (!origin) return callback(null, true);
+    const normalized = origin.replace(/\/+$/, '');
+    if (TRUSTED_ORIGINS.includes(normalized)) {
+      return callback(null, true);
+    }
+    if (process.env.NODE_ENV !== 'production' && isDevOrigin(normalized)) {
+      return callback(null, true);
+    }
+    return callback(new Error(`CORS blocked for origin: ${origin}`), false);
   },
   credentials: true
 };
@@ -68,8 +86,15 @@ app.use(cors(corsOptions));
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 
-// Support Chrome Private Network Access (PNA) and permission headers
+// Security headers + Chrome Private Network Access (PNA)
 app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('X-XSS-Protection', '0');
+  if (process.env.NODE_ENV === 'production') {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
   if (req.headers['access-control-request-private-network']) {
     res.setHeader('Access-Control-Allow-Private-Network', 'true');
   }
@@ -79,6 +104,9 @@ app.use((req, res, next) => {
   );
   next();
 });
+
+// General API rate limiting
+app.use('/api', apiRateLimiter);
 
 // Serve static uploads with immutable browser/proxy caching and CORS
 app.use('/uploads', express.static(path.join(__dirname, 'uploads'), {
