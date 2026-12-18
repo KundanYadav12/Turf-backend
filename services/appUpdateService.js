@@ -1,8 +1,55 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const https = require('https');
 const db = require('../config/database');
 const { getIO } = require('./socketService');
+
+const PLAY_STORE_PACKAGE_ID = process.env.PLAY_STORE_PACKAGE_ID || 'com.scoreavenue.app';
+const PLAY_STORE_URL = `https://play.google.com/store/apps/details?id=${PLAY_STORE_PACKAGE_ID}`;
+let playStoreCache = { version: null, fetchedAt: 0 };
+
+/**
+ * Fetch latest published versionName from Google Play Store listing (cached 10 mins)
+ */
+function fetchPlayStoreVersion(packageId = PLAY_STORE_PACKAGE_ID) {
+  const now = Date.now();
+  if (playStoreCache.version && now - playStoreCache.fetchedAt < 10 * 60 * 1000) {
+    return Promise.resolve(playStoreCache.version);
+  }
+  return new Promise((resolve) => {
+    const req = https.get(
+      `https://play.google.com/store/apps/details?id=${encodeURIComponent(packageId)}&hl=en&gl=IN`,
+      { headers: { 'User-Agent': 'Mozilla/5.0' }, timeout: 5000 },
+      (res) => {
+        if (res.statusCode !== 200) {
+          res.resume();
+          return resolve(null);
+        }
+        let html = '';
+        res.on('data', (chunk) => {
+          html += chunk;
+          if (html.length > 600000) req.destroy();
+        });
+        res.on('end', () => {
+          const match =
+            html.match(/\[\[\["(\d+\.\d+(?:\.\d+)?)"\]\]\]/) ||
+            html.match(/"softwareVersion"\s*:\s*"(\d+\.\d+(?:\.\d+)?)"/);
+          const ver = match ? match[1] : null;
+          if (ver) {
+            playStoreCache = { version: ver, fetchedAt: Date.now() };
+          }
+          resolve(ver);
+        });
+      }
+    );
+    req.on('error', () => resolve(null));
+    req.on('timeout', () => {
+      req.destroy();
+      resolve(null);
+    });
+  });
+}
 
 /**
  * Compare two semver strings: v1, v2 (e.g. '1.1.0', '1.0.9')
@@ -58,10 +105,45 @@ async function checkAppUpdate({ platform = 'android', currentVersion = '1.0.0', 
     }
   }
 
-  // 2. Query the latest PUBLISHED release for this platform (or 'all')
+  // 2. Check live Google Play Store version (plus optional env override)
+  if (normPlatform === 'android') {
+    const liveStoreVersion =
+      (await fetchPlayStoreVersion(PLAY_STORE_PACKAGE_ID)) ||
+      (process.env.PLAY_STORE_LATEST_VERSION ? String(process.env.PLAY_STORE_LATEST_VERSION).trim() : null);
+    const envBuild = parseInt(process.env.PLAY_STORE_LATEST_BUILD, 10) || 0;
+    const minStoreVersion = process.env.PLAY_STORE_MIN_VERSION || '1.0.0';
+
+    const storeVerHigher = liveStoreVersion && compareSemver(liveStoreVersion, safeVersion) > 0;
+    const storeBuildHigher = envBuild > 0 && envBuild > safeBuild;
+    const belowStoreMin = compareSemver(safeVersion, minStoreVersion) < 0;
+
+    if (storeVerHigher || storeBuildHigher || belowStoreMin) {
+      const targetVer = liveStoreVersion || safeVersion;
+      return {
+        hasUpdate: true,
+        updateType: 'NATIVE',
+        isMandatory: belowStoreMin,
+        currentVersion: safeVersion,
+        currentBuildNumber: safeBuild,
+        release: {
+          id: `playstore-${targetVer}-${envBuild || 0}`,
+          version: targetVer,
+          buildNumber: envBuild || safeBuild + 1,
+          title: 'Update Available on Google Play',
+          releaseNotes: 'A new version of ScoreAvenue is available on Google Play Store.\nTap Update to install the latest features and fixes.',
+          updateType: 'NATIVE',
+          isMandatory: belowStoreMin,
+          playStoreUrl: PLAY_STORE_URL
+        }
+      };
+    }
+  }
+
+  // 3. Fallback: Query latest PUBLISHED NATIVE release in DB (ignores old web OTA popups)
   const releases = await db.query(`
     SELECT * FROM app_releases 
     WHERE status = 'PUBLISHED' 
+      AND update_type = 'NATIVE'
       AND (platform = ? OR platform = 'all')
     ORDER BY build_number DESC, id DESC
     LIMIT 5

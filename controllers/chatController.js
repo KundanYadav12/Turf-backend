@@ -119,6 +119,19 @@ async function markAsRead(req, res, next) {
   }
 }
 
+// POST /api/chat/conversations/:id/ack
+async function acknowledgeMessages(req, res, next) {
+  try {
+    const userId = req.user.id;
+    const { id } = req.params;
+    const { messageIds } = req.body || {};
+    const result = await chatService.acknowledgeMessages(id, userId, messageIds);
+    res.json({ success: true, data: result });
+  } catch (error) {
+    next(error);
+  }
+}
+
 // POST /api/chat/direct
 async function getOrCreateDirectChat(req, res, next) {
   try {
@@ -228,7 +241,8 @@ async function deleteMessage(req, res, next) {
   try {
     const userId = req.user.id;
     const { messageId } = req.params;
-    await chatService.deleteMessage(messageId, userId);
+    const conversationId = req.body?.conversationId || req.query?.conversationId || null;
+    await chatService.deleteMessage(messageId, userId, conversationId);
     res.json({ success: true, message: 'Message deleted' });
   } catch (error) {
     next(error);
@@ -240,11 +254,11 @@ async function editMessage(req, res, next) {
   try {
     const userId = req.user.id;
     const { messageId } = req.params;
-    const { content } = req.body;
+    const { content, conversationId } = req.body;
     if (!content || !content.trim()) {
       return res.status(400).json({ success: false, message: 'Message content cannot be empty' });
     }
-    await chatService.editMessage(messageId, userId, content);
+    await chatService.editMessage(messageId, userId, content, conversationId || null);
     res.json({ success: true, message: 'Message edited' });
   } catch (error) {
     next(error);
@@ -282,6 +296,7 @@ module.exports = {
   getMessages,
   sendMessage,
   markAsRead,
+  acknowledgeMessages,
   getOrCreateDirectChat,
   getTeamChat,
   getTournamentChat,

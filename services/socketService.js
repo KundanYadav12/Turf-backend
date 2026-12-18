@@ -370,6 +370,18 @@ function initSocket(server) {
       }
     });
 
+    socket.on('chat:ack', async ({ conversationId, userId, messageIds } = {}) => {
+      try {
+        const uId = socket.userId || userId;
+        if (conversationId && uId) {
+          const chatService = require('./chatService');
+          await chatService.acknowledgeMessages(conversationId, uId, messageIds || null);
+        }
+      } catch (err) {
+        console.warn('⚠️ chat:ack error:', err.message);
+      }
+    });
+
     // Helper to calculate exact viewer count (excluding broadcasters)
     const getRoomViewerCount = (mId) => {
       const room = io.sockets.adapter.rooms.get(`stream:${mId}`);

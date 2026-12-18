@@ -16,8 +16,23 @@ async function ensureChatSchema() {
       try {
         const migrateChat = require('../database/migrate_chat_system');
         await migrateChat();
+        await db.query(`
+          CREATE TABLE IF NOT EXISTS chat_pending_deliveries (
+            id BIGINT AUTO_INCREMENT PRIMARY KEY,
+            message_uuid VARCHAR(64) NOT NULL,
+            conversation_id INT NOT NULL,
+            recipient_user_id INT NOT NULL,
+            sender_id INT NOT NULL,
+            payload_json LONGTEXT NOT NULL,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            expires_at DATETIME NOT NULL,
+            UNIQUE KEY uniq_msg_recipient (message_uuid, recipient_user_id),
+            KEY idx_conv_recipient (conversation_id, recipient_user_id),
+            KEY idx_expires (expires_at)
+          )
+        `);
         schemaEnsured = true;
-        console.log('✓ Chat System tables verified and ready.');
+        console.log('✓ Chat System tables verified and ready (ephemeral relay mode).');
       } catch (err) {
         console.warn('⚠️ Chat schema ensure check:', err.message);
       } finally {
@@ -558,7 +573,8 @@ async function getConversationDetails(conversationId, userId) {
 /**
  * 6. Get Paginated Conversation Messages (WhatsApp style: latest 30, cursor pagination)
  */
-async function getConversationMessages(conversationId, userId, { cursor = null, limit = 40 } = {}) {
+async function getConversationMessages(conversationId, userId, { cursor = null, limit = 100 } = {}) {
+  await ensureChatSchema();
   const conv = await getConversationById(conversationId);
   if (!conv) {
     const err = new Error('Conversation not found');
@@ -578,108 +594,40 @@ async function getConversationMessages(conversationId, userId, { cursor = null, 
     throw err;
   }
 
-  const userJoinedAt = parts[0].joined_at;
+  // Purge expired pending deliveries (>7 days old)
+  await db.query(`DELETE FROM chat_pending_deliveries WHERE expires_at < NOW()`).catch(() => {});
 
-  let querySql = `
-    SELECT m.*, 
-           u.full_name as sender_name, 
-           u.username as sender_username, 
-           u.profile_photo as sender_photo,
-           rm.content as reply_content,
-           rm.message_type as reply_type,
-           ru.full_name as reply_sender_name
-    FROM chat_messages m
-    LEFT JOIN users u ON m.sender_id = u.id
-    LEFT JOIN chat_messages rm ON m.reply_to_message_id = rm.id
-    LEFT JOIN users ru ON rm.sender_id = ru.id
-    WHERE m.conversation_id = ? 
-  `;
-  const queryParams = [conv.id];
+  const safeLimit = Math.min(Math.max(Number(limit) || 100, 1), 200);
+  const pendingRows = await db.query(
+    `SELECT payload_json
+     FROM chat_pending_deliveries
+     WHERE conversation_id = ? AND recipient_user_id = ?
+     ORDER BY id ASC
+     LIMIT ?`,
+    [conv.id, uId, safeLimit]
+  );
 
-  if (cursor) {
-    querySql += ` AND m.id < ? `;
-    queryParams.push(Number(cursor));
-  }
-
-  querySql += ` ORDER BY m.id DESC LIMIT ?`;
-  queryParams.push(Math.min(Number(limit) || 40, 100));
-
-  const messages = await db.query(querySql, queryParams);
-
-  // Fetch attachments for these messages
-  if (messages.length > 0) {
-    const msgIds = messages.map(m => m.id);
-    const placeholders = msgIds.map(() => '?').join(',');
-    const attachments = await db.query(
-      `SELECT * FROM chat_message_attachments WHERE message_id IN (${placeholders})`,
-      msgIds
-    );
-
-    const attachMap = new Map();
-    for (const a of attachments) {
-      if (!attachMap.has(a.message_id)) attachMap.set(a.message_id, []);
-      attachMap.get(a.message_id).push({
-        id: a.id,
-        fileUrl: a.file_url,
-        fileName: a.file_name,
-        fileType: a.file_type,
-        fileSize: a.file_size
-      });
-    }
-
-    // Read receipts
-    const receipts = await db.query(
-      `SELECT message_id, user_id, read_at FROM chat_read_receipts WHERE message_id IN (${placeholders})`,
-      msgIds
-    );
-    const receiptMap = new Map();
-    for (const r of receipts) {
-      if (!receiptMap.has(r.message_id)) receiptMap.set(r.message_id, []);
-      receiptMap.get(r.message_id).push({ userId: r.user_id, readAt: r.read_at });
-    }
-
-    for (const msg of messages) {
-      msg.attachments = attachMap.get(msg.id) || [];
-      msg.readReceipts = receiptMap.get(msg.id) || [];
+  const items = [];
+  for (const row of pendingRows) {
+    try {
+      const parsed = typeof row.payload_json === 'string' ? JSON.parse(row.payload_json) : row.payload_json;
+      if (parsed) items.push(parsed);
+    } catch (_) {
+      // Skip malformed JSON
     }
   }
-
-  // Reverse so chronological order (oldest to newest in the loaded batch)
-  const items = messages.reverse().map(m => ({
-    id: m.id,
-    uuid: m.uuid,
-    conversationId: m.conversation_id,
-    senderId: m.sender_id,
-    senderName: m.sender_name || 'System',
-    senderUsername: m.sender_username,
-    senderPhoto: m.sender_photo,
-    messageType: m.message_type,
-    content: m.is_deleted ? 'This message was deleted' : m.content,
-    replyTo: m.reply_to_message_id ? {
-      id: m.reply_to_message_id,
-      content: m.reply_content,
-      type: m.reply_type,
-      senderName: m.reply_sender_name
-    } : null,
-    attachments: m.attachments || [],
-    readReceipts: m.readReceipts || [],
-    isEdited: Boolean(m.is_edited),
-    isDeleted: Boolean(m.is_deleted),
-    createdAt: m.created_at
-  }));
-
-  const nextCursor = messages.length > 0 ? messages[0].id : null;
 
   return {
     items,
-    nextCursor
+    nextCursor: null
   };
 }
 
 /**
  * 7. Send a Message
  */
-async function sendMessage(conversationId, senderId, { content, messageType = 'TEXT', replyToMessageId = null, attachments = [] }) {
+async function sendMessage(conversationId, senderId, { content, messageType = 'TEXT', replyToMessageId = null, replyTo = null, attachments = [] }) {
+  await ensureChatSchema();
   const conv = await getConversationById(conversationId);
   if (!conv) {
     const err = new Error('Conversation not found');
@@ -725,45 +673,32 @@ async function sendMessage(conversationId, senderId, { content, messageType = 'T
   }
 
   const msgUuid = crypto.randomUUID();
-  const res = await db.query(
-    `INSERT INTO chat_messages (uuid, conversation_id, sender_id, message_type, content, reply_to_message_id)
-     VALUES (?, ?, ?, ?, ?, ?)`,
-    [msgUuid, conv.id, sId, messageType, content || '', replyToMessageId || null]
-  );
-  const messageId = res.insertId;
+  const messageId = msgUuid;
 
-  // Insert attachments
-  const savedAttachments = [];
-  if (Array.isArray(attachments) && attachments.length > 0) {
-    for (const att of attachments) {
-      const attRes = await db.query(
-        `INSERT INTO chat_message_attachments (message_id, file_url, file_name, file_type, file_size)
-         VALUES (?, ?, ?, ?, ?)`,
-        [messageId, att.fileUrl, att.fileName || 'file', att.fileType || 'image/jpeg', att.fileSize || 0]
-      );
-      savedAttachments.push({
-        id: attRes.insertId,
+  // Build attachment descriptors without persisting messages in DB
+  const savedAttachments = Array.isArray(attachments)
+    ? attachments.map((att, idx) => ({
+        id: `${msgUuid}_att_${idx}`,
         fileUrl: att.fileUrl,
-        fileName: att.fileName,
-        fileType: att.fileType,
-        fileSize: att.fileSize
-      });
-    }
-  }
+        fileName: att.fileName || 'file',
+        fileType: att.fileType || 'image/jpeg',
+        fileSize: att.fileSize || 0
+      }))
+    : [];
 
-  // Update conversation last message preview
-  let preview = content ? content.slice(0, 100) : '';
+  // Update conversation metadata (no message body stored in chat_messages)
+  let preview = content ? String(content).slice(0, 100) : '';
   if (messageType === 'IMAGE') {
     preview = '📷 Photo';
   } else if (messageType === 'SYSTEM') {
-    preview = content;
+    preview = content ? String(content).slice(0, 100) : '';
   }
 
   await db.query(
     `UPDATE chat_conversations 
-     SET last_message_id = ?, last_message_preview = ?, last_message_at = NOW() 
+     SET last_message_id = NULL, last_message_preview = ?, last_message_at = NOW() 
      WHERE id = ?`,
-    [messageId, preview, conv.id]
+    [preview, conv.id]
   );
 
   // Increment unread count for other active participants
@@ -781,25 +716,14 @@ async function sendMessage(conversationId, senderId, { content, messageType = 'T
   );
   const sender = senders[0] || {};
 
-  // Fetch reply preview if any
-  let replyObj = null;
-  if (replyToMessageId) {
-    const replies = await db.query(
-      `SELECT m.id, m.content, m.message_type, u.full_name as sender_name 
-       FROM chat_messages m 
-       LEFT JOIN users u ON m.sender_id = u.id 
-       WHERE m.id = ?`,
-      [replyToMessageId]
-    );
-    if (replies.length > 0) {
-      replyObj = {
-        id: replies[0].id,
-        content: replies[0].content,
-        type: replies[0].message_type,
-        senderName: replies[0].sender_name
-      };
-    }
-  }
+  const replyObj = replyTo && typeof replyTo === 'object'
+    ? {
+        id: replyTo.id || replyToMessageId,
+        content: replyTo.content || '',
+        type: replyTo.type || replyTo.messageType || 'TEXT',
+        senderName: replyTo.senderName || ''
+      }
+    : null;
 
   const messagePayload = {
     id: messageId,
@@ -820,6 +744,24 @@ async function sendMessage(conversationId, senderId, { content, messageType = 'T
     createdAt: new Date().toISOString()
   };
 
+  // Queue ephemeral pending delivery for other active participants (deleted on ACK or after 7 days)
+  const participants = await db.query(
+    `SELECT user_id, unread_count FROM chat_participants WHERE conversation_id = ? AND left_at IS NULL`,
+    [conv.id]
+  );
+  const serializedPayload = JSON.stringify(messagePayload);
+  for (const p of participants) {
+    if (Number(p.user_id) !== sId) {
+      await db.query(
+        `INSERT INTO chat_pending_deliveries
+          (message_uuid, conversation_id, recipient_user_id, sender_id, payload_json, expires_at)
+         VALUES (?, ?, ?, ?, ?, DATE_ADD(NOW(), INTERVAL 7 DAY))
+         ON DUPLICATE KEY UPDATE payload_json = VALUES(payload_json), expires_at = VALUES(expires_at)`,
+        [msgUuid, conv.id, p.user_id, sId, serializedPayload]
+      );
+    }
+  }
+
   // Broadcast real-time Socket.IO events
   const io = getSocketIO();
   if (io) {
@@ -828,11 +770,6 @@ async function sendMessage(conversationId, senderId, { content, messageType = 'T
     io.to(`chat:conversation:${conv.uuid}`).emit('chat:new_message', messagePayload);
 
     // 2. To every participant's personal room for conversation list update & unread badge
-    const participants = await db.query(
-      `SELECT user_id, unread_count FROM chat_participants WHERE conversation_id = ? AND left_at IS NULL`,
-      [conv.id]
-    );
-
     for (const p of participants) {
       io.to(`user:${p.user_id}`).emit('chat:conversation_updated', {
         conversationId: conv.id,
@@ -1137,41 +1074,72 @@ async function updateMemberRole(conversationId, actorUserId, targetUserId, newRo
 /**
  * 13. Delete Message
  */
-async function deleteMessage(messageId, userId) {
-  const mId = Number(messageId);
+async function acknowledgeMessages(conversationId, userId, messageIds = null) {
+  await ensureChatSchema();
+  const conv = await getConversationById(conversationId);
+  if (!conv) return { deleted: 0 };
+
+  const uId = Number(userId);
+  if (Array.isArray(messageIds) && messageIds.length > 0) {
+    const cleanIds = messageIds.map((id) => String(id)).filter(Boolean);
+    if (cleanIds.length === 0) return { deleted: 0 };
+    const placeholders = cleanIds.map(() => '?').join(',');
+    const res = await db.query(
+      `DELETE FROM chat_pending_deliveries
+       WHERE conversation_id = ? AND recipient_user_id = ? AND message_uuid IN (${placeholders})`,
+      [conv.id, uId, ...cleanIds]
+    );
+    return { deleted: res.affectedRows || 0 };
+  }
+
+  const res = await db.query(
+    `DELETE FROM chat_pending_deliveries WHERE conversation_id = ? AND recipient_user_id = ?`,
+    [conv.id, uId]
+  );
+  return { deleted: res.affectedRows || 0 };
+}
+
+async function deleteMessage(messageId, userId, conversationId = null) {
+  await ensureChatSchema();
+  const msgKey = String(messageId);
   const uId = Number(userId);
 
-  const msgs = await db.query(`SELECT * FROM chat_messages WHERE id = ? LIMIT 1`, [mId]);
-  if (!msgs || msgs.length === 0) {
-    const err = new Error('Message not found');
-    err.status = 404;
-    throw err;
-  }
-  const msg = msgs[0];
-
-  // Allow if sender or group admin/owner
-  const parts = await db.query(
-    `SELECT role FROM chat_participants WHERE conversation_id = ? AND user_id = ? LIMIT 1`,
-    [msg.conversation_id, uId]
+  const pending = await db.query(
+    `SELECT conversation_id, sender_id FROM chat_pending_deliveries WHERE message_uuid = ? LIMIT 1`,
+    [msgKey]
   );
-  const userRole = parts && parts.length > 0 ? parts[0].role : null;
-  const isSender = Number(msg.sender_id) === uId;
-  const isAdmin = userRole === 'ADMIN' || userRole === 'OWNER';
 
-  if (!isSender && !isAdmin) {
-    const err = new Error('Forbidden. Cannot delete this message.');
-    err.status = 403;
-    throw err;
+  let convId = pending.length > 0 ? pending[0].conversation_id : null;
+  let senderId = pending.length > 0 ? Number(pending[0].sender_id) : null;
+
+  if (!convId && conversationId) {
+    const conv = await getConversationById(conversationId);
+    if (conv) convId = conv.id;
   }
 
-  await db.query(`UPDATE chat_messages SET is_deleted = 1, content = '' WHERE id = ?`, [mId]);
+  if (convId) {
+    const parts = await db.query(
+      `SELECT role FROM chat_participants WHERE conversation_id = ? AND user_id = ? AND left_at IS NULL LIMIT 1`,
+      [convId, uId]
+    );
+    const userRole = parts && parts.length > 0 ? parts[0].role : null;
+    const isAdmin = userRole === 'ADMIN' || userRole === 'OWNER';
+    const isSender = senderId === null || senderId === uId;
+    if (!parts || parts.length === 0 || (!isSender && !isAdmin)) {
+      const err = new Error('Forbidden. Cannot delete this message.');
+      err.status = 403;
+      throw err;
+    }
 
-  const io = getSocketIO();
-  if (io) {
-    io.to(`chat:conversation:${msg.conversation_id}`).emit('chat:message_deleted', {
-      messageId: mId,
-      conversationId: msg.conversation_id
-    });
+    await db.query(`DELETE FROM chat_pending_deliveries WHERE message_uuid = ?`, [msgKey]);
+
+    const io = getSocketIO();
+    if (io) {
+      io.to(`chat:conversation:${convId}`).emit('chat:message_deleted', {
+        messageId: msgKey,
+        conversationId: convId
+      });
+    }
   }
 
   return { success: true };
@@ -1180,37 +1148,53 @@ async function deleteMessage(messageId, userId) {
 /**
  * 14. Edit Message
  */
-async function editMessage(messageId, userId, newContent) {
-  const mId = Number(messageId);
+async function editMessage(messageId, userId, newContent, conversationId = null) {
+  await ensureChatSchema();
+  const msgKey = String(messageId);
   const uId = Number(userId);
+  const trimmed = String(newContent || '').trim();
 
-  const msgs = await db.query(`SELECT * FROM chat_messages WHERE id = ? LIMIT 1`, [mId]);
-  if (!msgs || msgs.length === 0) {
-    const err = new Error('Message not found');
-    err.status = 404;
-    throw err;
-  }
-  const msg = msgs[0];
+  const pendingRows = await db.query(
+    `SELECT id, conversation_id, sender_id, payload_json FROM chat_pending_deliveries WHERE message_uuid = ?`,
+    [msgKey]
+  );
 
-  if (Number(msg.sender_id) !== uId) {
+  let convId = pendingRows.length > 0 ? pendingRows[0].conversation_id : null;
+  if (pendingRows.length > 0 && Number(pendingRows[0].sender_id) !== uId) {
     const err = new Error('Forbidden. You can only edit your own messages.');
     err.status = 403;
     throw err;
   }
 
-  await db.query(
-    `UPDATE chat_messages SET content = ?, is_edited = 1 WHERE id = ?`,
-    [newContent.trim(), mId]
-  );
+  for (const row of pendingRows) {
+    try {
+      const payload = typeof row.payload_json === 'string' ? JSON.parse(row.payload_json) : row.payload_json;
+      payload.content = trimmed;
+      payload.isEdited = true;
+      await db.query(
+        `UPDATE chat_pending_deliveries SET payload_json = ? WHERE id = ?`,
+        [JSON.stringify(payload), row.id]
+      );
+    } catch (_) {
+      // Ignore parse errors
+    }
+  }
 
-  const io = getSocketIO();
-  if (io) {
-    io.to(`chat:conversation:${msg.conversation_id}`).emit('chat:message_edited', {
-      messageId: mId,
-      conversationId: msg.conversation_id,
-      content: newContent.trim(),
-      isEdited: true
-    });
+  if (!convId && conversationId) {
+    const conv = await getConversationById(conversationId);
+    if (conv) convId = conv.id;
+  }
+
+  if (convId) {
+    const io = getSocketIO();
+    if (io) {
+      io.to(`chat:conversation:${convId}`).emit('chat:message_edited', {
+        messageId: msgKey,
+        conversationId: convId,
+        content: trimmed,
+        isEdited: true
+      });
+    }
   }
 
   return { success: true };
@@ -1319,6 +1303,7 @@ module.exports = {
   getUserConversations,
   getConversationDetails,
   getConversationMessages,
+  acknowledgeMessages,
   sendMessage,
   markConversationAsRead,
   updateGroupSettings,

@@ -395,9 +395,22 @@ async function close() {
   }
 }
 
+function getConnectionInfo() {
+  return {
+    engine: useSqlite ? 'SQLite' : 'MySQL',
+    database: useSqlite ? 'turf_sports_db.sqlite' : mysqlConfig.database,
+    host: useSqlite ? 'local-file' : mysqlConfig.host,
+    port: useSqlite ? null : mysqlConfig.port,
+    user: useSqlite ? null : mysqlConfig.user,
+    sourceConfig: 'backend/config/database.js',
+    envFile: 'backend/.env'
+  };
+}
+
 module.exports = {
   query,
   transaction,
-  close
+  close,
+  getConnectionInfo
 };
 

@@ -14,6 +14,8 @@ if (!fs.existsSync(BRANDING_UPLOAD_DIR)) {
 let cachedBranding = null;
 let columnsVerified = false;
 
+const VALID_SPLASH_ANIMATIONS = ['orbit', 'pulse', 'slide', 'minimal'];
+
 const DEFAULT_BRANDING = {
   appName: 'TurfSpot',
   appTagline: 'Sports Hub',
@@ -21,6 +23,7 @@ const DEFAULT_BRANDING = {
   faviconUrl: '/favicon.ico',
   logoDarkUrl: null,
   contactEmail: null,
+  splashAnimation: 'orbit',
   showExploreVenues: true,
   showMyBookings: true,
   showChatImageUpload: true,
@@ -51,6 +54,10 @@ async function ensureBrandingColumns() {
     if (!colNames.includes('disable_right_click')) {
       await db.query('ALTER TABLE app_branding ADD COLUMN disable_right_click TINYINT(1) NOT NULL DEFAULT 0');
       console.log('✅ Added disable_right_click column to app_branding');
+    }
+    if (!colNames.includes('splash_animation')) {
+      await db.query("ALTER TABLE app_branding ADD COLUMN splash_animation VARCHAR(32) NOT NULL DEFAULT 'orbit'");
+      console.log('✅ Added splash_animation column to app_branding');
     }
     columnsVerified = true;
   } catch (err) {
@@ -86,6 +93,7 @@ function formatBranding(row) {
     rawFaviconUrl: rawFavicon,
     logoDarkUrl: row.logo_dark_url || null,
     contactEmail: row.contact_email || null,
+    splashAnimation: VALID_SPLASH_ANIMATIONS.includes(row.splash_animation) ? row.splash_animation : 'orbit',
     showExploreVenues: row.show_explore_venues !== undefined && row.show_explore_venues !== null ? (Number(row.show_explore_venues) === 1) : true,
     showMyBookings: row.show_my_bookings !== undefined && row.show_my_bookings !== null ? (Number(row.show_my_bookings) === 1) : true,
     showChatImageUpload: row.show_chat_image_upload !== undefined && row.show_chat_image_upload !== null ? (Number(row.show_chat_image_upload) === 1) : true,
@@ -216,7 +224,7 @@ async function processFaviconUpload(file) {
 /**
  * Update software branding settings (Superadmin / Admin only)
  */
-async function updateBranding({ appName, appTagline, logoFile, faviconFile, removeLogo, removeFavicon, contactEmail, user, ipAddress }) {
+async function updateBranding({ appName, appTagline, logoFile, faviconFile, removeLogo, removeFavicon, contactEmail, splashAnimation, user, ipAddress }) {
   // Validate name
   const trimmedName = String(appName || '').trim();
   if (!trimmedName || trimmedName.length < 2) {
@@ -231,6 +239,20 @@ async function updateBranding({ appName, appTagline, logoFile, faviconFile, remo
   // Get current branding
   const [current] = await db.query('SELECT * FROM app_branding WHERE id = 1');
   const currentFormatted = formatBranding(current);
+
+  let nextSplashAnimation = currentFormatted.splashAnimation || 'orbit';
+  if (splashAnimation !== undefined && splashAnimation !== null && String(splashAnimation).trim() !== '') {
+    const requestedAnim = String(splashAnimation).trim().toLowerCase();
+    if (!VALID_SPLASH_ANIMATIONS.includes(requestedAnim)) {
+      throw { statusCode: 400, message: 'Invalid splash animation option.' };
+    }
+    if (requestedAnim !== nextSplashAnimation) {
+      if (String(user?.role || '').toUpperCase() !== 'SUPER_ADMIN') {
+        throw { statusCode: 403, message: 'Only Superadmin can change the splash animation option.' };
+      }
+      nextSplashAnimation = requestedAnim;
+    }
+  }
 
   let newLogoUrl = current?.logo_url || '/logo.png';
   let newFaviconUrl = current?.favicon_url || '/favicon.ico';
@@ -255,6 +277,7 @@ async function updateBranding({ appName, appTagline, logoFile, faviconFile, remo
         logo_url = ?,
         favicon_url = ?,
         contact_email = ?,
+        splash_animation = ?,
         updated_by = ?,
         updated_at = NOW()
     WHERE id = 1
@@ -264,6 +287,7 @@ async function updateBranding({ appName, appTagline, logoFile, faviconFile, remo
     newLogoUrl,
     newFaviconUrl,
     contactEmail ? String(contactEmail).trim() : null,
+    nextSplashAnimation,
     user?.id || null
   ]);
 
@@ -276,13 +300,15 @@ async function updateBranding({ appName, appTagline, logoFile, faviconFile, remo
       appName: currentFormatted.appName,
       appTagline: currentFormatted.appTagline,
       logoUrl: currentFormatted.rawLogoUrl,
-      faviconUrl: currentFormatted.rawFaviconUrl
+      faviconUrl: currentFormatted.rawFaviconUrl,
+      splashAnimation: currentFormatted.splashAnimation
     },
     updated: {
       appName: cachedBranding.appName,
       appTagline: cachedBranding.appTagline,
       logoUrl: cachedBranding.rawLogoUrl,
-      faviconUrl: cachedBranding.rawFaviconUrl
+      faviconUrl: cachedBranding.rawFaviconUrl,
+      splashAnimation: cachedBranding.splashAnimation
     }
   };
 
@@ -321,6 +347,7 @@ async function resetBranding({ user, ipAddress }) {
         favicon_url = '/favicon.ico',
         logo_dark_url = NULL,
         contact_email = NULL,
+        splash_animation = 'orbit',
         updated_by = ?,
         updated_at = NOW()
     WHERE id = 1

@@ -231,10 +231,65 @@ const updateVenueStatus = async (req, res, next) => {
   }
 };
 
+const getUserProfileById = async (req, res, next) => {
+  try {
+    const userId = req.params.id;
+    const users = await db.query(
+      `SELECT u.*, r.name as role
+       FROM users u
+       LEFT JOIN user_roles ur ON u.id = ur.user_id
+       LEFT JOIN roles r ON ur.role_id = r.id
+       WHERE u.id = ?
+       LIMIT 1`,
+      [userId]
+    );
+    if (!users || users.length === 0) {
+      return res.status(404).json({ success: false, message: 'User not found.' });
+    }
+    const u = users[0];
+
+    let playerProfile = null;
+    try {
+      const statisticsAwardsService = require('../services/statisticsAwardsService');
+      playerProfile = await statisticsAwardsService.getPlayerProfile(userId, req.user);
+    } catch (e) {}
+
+    res.json({
+      success: true,
+      data: {
+        id: u.id,
+        fullName: u.full_name,
+        username: u.username,
+        email: u.email,
+        phone: u.phone || null,
+        profilePhoto: u.profile_photo || null,
+        role: u.role || 'PLAYER',
+        status: u.status || 'ACTIVE',
+        city: u.city || null,
+        state: u.state || null,
+        country: u.country || null,
+        primarySportSlug: u.primary_sport_slug || null,
+        primaryPosition: u.primary_position || null,
+        jerseyNumber: u.jersey_number || null,
+        battingStyle: u.batting_style || null,
+        bowlingStyle: u.bowling_style || null,
+        experienceLevel: u.experience_level || null,
+        createdAt: u.created_at,
+        lastLoginAt: u.last_login_at || null,
+        teams: playerProfile?.teams || [],
+        careerStats: playerProfile?.careerStats || null
+      }
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
 module.exports = {
   ensureLastLoginColumn,
   getAdminDashboardStats,
   getUsers,
+  getUserProfileById,
   updateUserStatus,
   getVenues,
   updateVenueStatus

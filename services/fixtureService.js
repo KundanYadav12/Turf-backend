@@ -995,6 +995,55 @@ async function getBracketTree(tournamentId) {
   };
 }
 
+/**
+ * Checks if the league/group stage has finished and auto-generates the next
+ * knockout stage fixtures (4 or 8 teams) using generateKnockoutBracket.
+ */
+async function autoGenerateNextStageFixtures(tournamentId, user) {
+  const tournaments = await db.query(
+    `SELECT id, uuid, format, sport_config FROM tournaments WHERE id = ? OR uuid = ? LIMIT 1`,
+    [tournamentId, tournamentId]
+  );
+  if (!tournaments || tournaments.length === 0) return null;
+  const t = tournaments[0];
+
+  let sportConfig = {};
+  try {
+    sportConfig = typeof t.sport_config === 'string' ? JSON.parse(t.sport_config) : (t.sport_config || {});
+  } catch {}
+  const stages = Array.isArray(sportConfig?.stages) ? sportConfig.stages : [];
+  const firstStage = stages[0];
+  if (!firstStage || (firstStage.type !== 'league' && firstStage.type !== 'group')) {
+    return null;
+  }
+
+  const allMatches = await db.query(
+    `SELECT id, category, status FROM tournament_matches WHERE tournament_id = ?`,
+    [t.id]
+  );
+  if (!allMatches || allMatches.length === 0) return null;
+
+  const hasKnockout = allMatches.some((m) =>
+    ['Knockout', 'Quarter-Final', 'Semi-Final', 'Final'].includes(m.category)
+  );
+  if (hasKnockout) return null;
+
+  const leagueMatches = allMatches.filter((m) => m.category === 'League' || !m.category);
+  const allLeagueDone = leagueMatches.length > 0 && leagueMatches.every((m) => m.status === 'COMPLETED');
+  if (!allLeagueDone) return null;
+
+  const advancingCount = Number(firstStage.teamsAdvancing) || 4;
+  if (advancingCount !== 4 && advancingCount !== 8) {
+    return null;
+  }
+
+  return generateKnockoutBracket({
+    tournamentId: t.uuid || t.id,
+    user,
+    options: { topN: advancingCount }
+  });
+}
+
 module.exports = {
   resolveTeamId,
   checkSchedulingConflicts,
@@ -1003,6 +1052,7 @@ module.exports = {
   deleteFixture,
   autoGenerateLeague,
   generateKnockoutBracket,
-  getBracketTree
+  getBracketTree,
+  autoGenerateNextStageFixtures
 };
 
