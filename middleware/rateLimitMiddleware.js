@@ -52,10 +52,10 @@ const authRateLimiter = createRateLimiter({
   message: 'Too many authentication attempts. Please wait a few minutes and try again.'
 });
 
-// General API flood protection
+// General API flood protection (generous enough for live scoring & venue shared Wi-Fi)
 const apiRateLimiter = createRateLimiter({
   windowMs: 60 * 1000, // 1 minute
-  max: 360,
+  max: 1200,
   message: 'Too many requests. Please slow down and try again.'
 });
 
