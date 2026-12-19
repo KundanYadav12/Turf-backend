@@ -2342,29 +2342,67 @@ async function getTournamentOverviewSummary(tournamentPublicId) {
   const pointsPerPlayer = totalPlayers > 0 ? Number((totalPoints / totalPlayers).toFixed(1)) : 0;
 
   const isCompleted = String(t.status || '').toUpperCase() === 'COMPLETED';
-  const finalMatch = matches.find((m) => {
+  const allFinalMatches = matches.filter((m) => {
     const cat = String(m.category || '').toLowerCase();
+    const st = String(m.status || '').toUpperCase();
     const isFinal = cat.includes('final') && !cat.includes('semi') && !cat.includes('quarter');
-    return isFinal && ['COMPLETED', 'FINISHED'].includes(String(m.status || '').toUpperCase());
+    return isFinal && st !== 'CANCELLED' && st !== 'ABANDONED';
   });
+  const finalMatches = allFinalMatches.filter((m) =>
+    ['COMPLETED', 'FINISHED'].includes(String(m.status || '').toUpperCase())
+  );
+  const pendingFinalCount = allFinalMatches.length - finalMatches.length;
 
   let championName = null;
   let runnerUpName = null;
 
-  if (finalMatch) {
-    const winId = finalMatch.winner_team_id
-      ? Number(finalMatch.winner_team_id)
-      : Number(finalMatch.team_a_score) > Number(finalMatch.team_b_score)
-      ? Number(finalMatch.team_a_id)
-      : Number(finalMatch.team_b_score) > Number(finalMatch.team_a_score)
-      ? Number(finalMatch.team_b_id)
-      : null;
-    if (winId === Number(finalMatch.team_a_id)) {
-      championName = finalMatch.team_a_name;
-      runnerUpName = finalMatch.team_b_name;
-    } else if (winId === Number(finalMatch.team_b_id)) {
-      championName = finalMatch.team_b_name;
-      runnerUpName = finalMatch.team_a_name;
+  if (finalMatches.length > 0) {
+    const tally = new Map();
+    for (const fm of finalMatches) {
+      const aId = Number(fm.team_a_id);
+      const bId = Number(fm.team_b_id);
+      if (!aId || !bId) continue;
+      if (!tally.has(aId)) tally.set(aId, { id: aId, name: fm.team_a_name, wins: 0, pts: 0 });
+      if (!tally.has(bId)) tally.set(bId, { id: bId, name: fm.team_b_name, wins: 0, pts: 0 });
+
+      let sA = Number(fm.team_a_score ?? 0);
+      let sB = Number(fm.team_b_score ?? 0);
+      if (sA === 0 && sB === 0 && fm.live_score_summary) {
+        const pair = String(fm.live_score_summary).match(/(\d+)\s*[-:]\s*(\d+)/);
+        if (pair) {
+          sA = parseInt(pair[1], 10) || 0;
+          sB = parseInt(pair[2], 10) || 0;
+        }
+      }
+      tally.get(aId).pts += sA;
+      tally.get(bId).pts += sB;
+
+      const winId = fm.winner_team_id
+        ? Number(fm.winner_team_id)
+        : sA > sB
+        ? aId
+        : sB > sA
+        ? bId
+        : null;
+      if (winId && tally.has(winId)) {
+        tally.get(winId).wins += 1;
+      }
+    }
+    const rankedFinalists = Array.from(tally.values()).sort((a, b) => {
+      if (b.wins !== a.wins) return b.wins - a.wins;
+      return b.pts - a.pts;
+    });
+    const seriesClinched =
+      pendingFinalCount === 0 ||
+      isCompleted ||
+      (rankedFinalists[0] && rankedFinalists[0].wins > allFinalMatches.length / 2);
+    if (
+      seriesClinched &&
+      rankedFinalists.length >= 2 &&
+      (rankedFinalists[0].wins > 0 || rankedFinalists[0].pts !== rankedFinalists[1].pts)
+    ) {
+      championName = rankedFinalists[0].name;
+      runnerUpName = rankedFinalists[1].name;
     }
   }
 
