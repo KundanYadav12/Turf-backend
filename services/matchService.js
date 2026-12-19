@@ -427,7 +427,7 @@ const getAllLiveMatches = async ({ tournamentId = null, sport = null, limit = 10
 async function abandonMatch(matchPublicId, user, reason = '') {
   const rows = await db.query(
     `SELECT tm.id, tm.uuid as public_id, tm.status, tm.tournament_id,
-            t.uuid as tournament_public_id, t.organizer_id, t.created_by
+            t.uuid as tournament_public_id, t.created_by
      FROM tournament_matches tm
      JOIN tournaments t ON tm.tournament_id = t.id
      WHERE tm.uuid = ? OR tm.id = ?
@@ -442,9 +442,7 @@ async function abandonMatch(matchPublicId, user, reason = '') {
   const m = rows[0];
   const role = String(user?.role || '').toUpperCase();
   const isAdmin = role === 'ADMIN' || role === 'SUPER_ADMIN';
-  const isCreator =
-    (m.organizer_id && Number(m.organizer_id) === Number(user?.id)) ||
-    (m.created_by && Number(m.created_by) === Number(user?.id));
+  const isCreator = Boolean(m.created_by && Number(m.created_by) === Number(user?.id));
 
   if (!isAdmin && !isCreator) {
     throw { statusCode: 403, message: 'Only the tournament creator or Superadmin can abandon a match.' };

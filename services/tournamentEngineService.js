@@ -1146,23 +1146,25 @@ async function _executeRecalculateStandings(tournamentId, options = {}) {
     }
   }
 
-  // Broadcast standings update event via Socket.IO
-  const io = getIO();
-  if (io) {
-    io.to(`tournament:${tournament.uuid}`).emit('tournament:standingsUpdated', {
-      tournamentId: tournament.uuid,
-      tournamentUuid: tournament.uuid,
-      tournamentNumericId: tournament.id,
-      isFrozen: shouldFreeze,
-      timestamp: new Date().toISOString()
-    });
-    io.to(`tournament:${tournament.id}`).emit('tournament:standingsUpdated', {
-      tournamentId: tournament.id,
-      tournamentUuid: tournament.uuid,
-      tournamentNumericId: tournament.id,
-      isFrozen: shouldFreeze,
-      timestamp: new Date().toISOString()
-    });
+  // Broadcast standings update event via Socket.IO (skip on read-only GET self-healing)
+  if (options.emitSocket !== false) {
+    const io = getIO();
+    if (io) {
+      io.to(`tournament:${tournament.uuid}`).emit('tournament:standingsUpdated', {
+        tournamentId: tournament.uuid,
+        tournamentUuid: tournament.uuid,
+        tournamentNumericId: tournament.id,
+        isFrozen: shouldFreeze,
+        timestamp: new Date().toISOString()
+      });
+      io.to(`tournament:${tournament.id}`).emit('tournament:standingsUpdated', {
+        tournamentId: tournament.id,
+        tournamentUuid: tournament.uuid,
+        tournamentNumericId: tournament.id,
+        isFrozen: shouldFreeze,
+        timestamp: new Date().toISOString()
+      });
+    }
   }
 }
 
@@ -1217,19 +1219,19 @@ async function getTournamentStandings(tournamentId) {
   const completedCount = Number(completedMatchMeta?.completed_count || 0);
   const totalPlayed = Number(standingsMeta?.total_played || 0);
 
-  // 1. Authoritative Recalculation on Read: Keep standings dynamic and strictly derived from completed matches
+  // 1. Authoritative Recalculation on Read: Keep standings dynamic without emitting Socket.IO loops
   const isTournamentCompleted = tournament.status === 'COMPLETED';
   if (!isTournamentCompleted) {
     try {
-      await recalculateStandings(tournament.id, { force: true });
+      await recalculateStandings(tournament.id, { force: true, emitSocket: false });
     } catch (recalcErr) {
       console.error(`❌ [getTournamentStandings] Error recalculating standings on read for tournament #${tournament.id}:`, recalcErr);
     }
   } else {
-    // If completed but completed matches count doesn't match total played in points_table, auto-heal:
-    if (completedCount > 0 && totalPlayed !== completedCount) {
+    // If completed but points_table has no played matches yet, auto-heal once without emitting socket loop
+    if (completedCount > 0 && totalPlayed === 0) {
       console.log(`⚡ [getTournamentStandings] Self-healing standings for tournament #${tournament.id} (${completedCount} completed matches vs ${totalPlayed} in table).`);
-      await recalculateStandings(tournament.id, { force: true });
+      await recalculateStandings(tournament.id, { force: true, emitSocket: false });
     }
   }
 
