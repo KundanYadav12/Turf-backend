@@ -5,7 +5,19 @@ async function migrate() {
   try {
     console.log('--- Migrating Module G: Fixing NRR and Standings Calculations ---');
 
-    // 1. Ensure Innings 1 exists for Match 1 so recalculation from match data matches
+    if (process.env.NODE_ENV === 'production') {
+      console.log('ℹ️ Skipping Module G demo backfill in production to preserve live data.');
+      return;
+    }
+
+    // 1. Ensure Match 1 exists before attempting demo/seed backfill
+    const [match1] = await db.query('SELECT id FROM tournament_matches WHERE id = 1');
+    if (!match1) {
+      console.log('ℹ️ Match #1 not found in this database; skipping Module G demo backfill.');
+      return;
+    }
+
+    // Ensure Innings 1 exists for Match 1 so recalculation from match data matches
     const [existingInn1] = await db.query(
       'SELECT id FROM cricket_innings WHERE match_id = 1 AND innings_number = 1'
     );
