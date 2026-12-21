@@ -2107,7 +2107,8 @@ const getTournamentDeleteImpact = async (tournamentId, user) => {
   }
   const tournament = rows[0];
 
-  const isSuperAdmin = user.role === 'ADMIN' || user.role === 'SUPER_ADMIN';
+  const role = String(user?.role || '').toUpperCase();
+  const isSuperAdmin = role === 'ADMIN' || role === 'SUPER_ADMIN' || role === 'SUPERADMIN';
   const isCreator = (tournament.created_by && String(tournament.created_by) === String(user.id)) ||
                     (tournament.venue_owner_id && String(tournament.venue_owner_id) === String(user.id));
 
@@ -2187,7 +2188,8 @@ const deleteTournament = async ({ tournamentId, user, force = false }) => {
   }
   const tournament = rows[0];
 
-  const isSuperAdmin = user.role === 'ADMIN' || user.role === 'SUPER_ADMIN';
+  const role = String(user?.role || '').toUpperCase();
+  const isSuperAdmin = role === 'ADMIN' || role === 'SUPER_ADMIN' || role === 'SUPERADMIN';
   const isCreator = (tournament.created_by && String(tournament.created_by) === String(user.id)) ||
                     (tournament.venue_owner_id && String(tournament.venue_owner_id) === String(user.id));
 

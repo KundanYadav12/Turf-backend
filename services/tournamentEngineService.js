@@ -837,7 +837,8 @@ async function _executeRecalculateStandings(tournamentId, options = {}) {
          OR UPPER(TRIM(COALESCE(tm.category, 'LEAGUE'))) IN ('LEAGUE', 'GROUP', 'ROUND_ROBIN', 'DOUBLES', 'SINGLES', 'MATCH', 'PICKLEBALL')
          OR tm.stage IS NULL
        )
-       AND UPPER(TRIM(COALESCE(tm.stage, ''))) NOT IN ('KNOCKOUT', 'PLAYOFF', 'QUARTER_FINAL', 'SEMI_FINAL', 'FINAL')`,
+       AND UPPER(TRIM(COALESCE(tm.stage, ''))) NOT IN ('KNOCKOUT', 'PLAYOFF', 'ROUND_OF_16', 'QUARTER_FINAL', 'SEMI_FINAL', 'THIRD_PLACE', 'FINAL')
+       AND UPPER(TRIM(COALESCE(tm.category, ''))) NOT IN ('KNOCKOUT', 'PLAYOFF', 'ROUND_OF_16', 'QUARTER_FINAL', 'SEMI_FINAL', 'THIRD_PLACE', 'FINAL')`,
     [tournament.id]
   );
 
