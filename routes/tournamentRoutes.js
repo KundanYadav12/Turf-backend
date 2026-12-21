@@ -1164,6 +1164,18 @@ router.post('/:id/fixtures/auto-knockout', authenticateUser, async (req, res, ne
   }
 });
 
+router.patch('/:id/highlight-visibility', authenticateUser, async (req, res, next) => {
+  try {
+    const data = await tournamentService.updateTournamentHighlightVisibility(req.params.id, req.body || {}, req.user);
+    res.json({ success: true, message: 'Highlight visibility updated!', data });
+  } catch (error) {
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({ success: false, message: error.message });
+    }
+    next(error);
+  }
+});
+
 module.exports = router;
 
 

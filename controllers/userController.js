@@ -217,6 +217,29 @@ async function getMyProfile(req, res, next) {
       }
     }
 
+    let hostedTournaments = [];
+    try {
+      hostedTournaments = await db.query(
+        `SELECT COALESCE(t.uuid, CAST(t.id AS CHAR)) AS id,
+                t.name,
+                t.format,
+                t.status,
+                t.start_date AS startDate,
+                t.end_date AS endDate,
+                COALESCE(v.city, 'Mumbai') AS city,
+                s.name AS sportName,
+                (SELECT COUNT(*) FROM tournament_teams tt WHERE tt.tournament_id = t.id AND tt.registration_status = 'APPROVED') AS teamsCount
+         FROM tournaments t
+         LEFT JOIN sports s ON t.sport_id = s.id
+         LEFT JOIN venues v ON t.venue_id = v.id
+         WHERE t.created_by = ?
+         ORDER BY t.id DESC`,
+        [userId]
+      );
+    } catch (err) {
+      console.warn('Error fetching hosted tournaments:', err.message);
+    }
+
     // 4. Calculate Age if dob is provided
     let age = null;
     if (user.dob) {
@@ -358,6 +381,9 @@ async function getMyProfile(req, res, next) {
       awardsWon: playerProfile.awardsWon || [],
       matchHistory: playerProfile.matchHistory || [],
       
+      // Hosted Tournaments (created by this user)
+      hostedTournaments: hostedTournaments || [],
+
       // Turf Owner Details
       venuesOwned: venuesOwned || [],
       totalVenuesCount: venuesOwned.length,

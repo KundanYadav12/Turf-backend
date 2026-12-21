@@ -2293,7 +2293,30 @@ const deleteTournament = async ({ tournamentId, user, force = false }) => {
   };
 };
 
+let _highlightColsEnsured = false;
+async function ensureHighlightVisibilityColumns() {
+  if (_highlightColsEnsured) return;
+  try {
+    const cols = await db.query(
+      `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
+       WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'tournaments'
+         AND COLUMN_NAME IN ('show_highest_scorer', 'show_highest_jodi')`
+    );
+    const existing = new Set(cols.map((c) => c.COLUMN_NAME));
+    if (!existing.has('show_highest_scorer')) {
+      await db.query('ALTER TABLE tournaments ADD COLUMN show_highest_scorer TINYINT(1) NOT NULL DEFAULT 1');
+    }
+    if (!existing.has('show_highest_jodi')) {
+      await db.query('ALTER TABLE tournaments ADD COLUMN show_highest_jodi TINYINT(1) NOT NULL DEFAULT 1');
+    }
+    _highlightColsEnsured = true;
+  } catch (e) {
+    console.warn('Could not ensure highlight visibility columns:', e.message);
+  }
+}
+
 async function getTournamentOverviewSummary(tournamentPublicId) {
+  await ensureHighlightVisibilityColumns();
   const t = await resolveTournamentStrict(tournamentPublicId);
 
   const [teamRows, playerRows, matchRows] = await Promise.all([
@@ -2422,17 +2445,48 @@ async function getTournamentOverviewSummary(tournamentPublicId) {
     } catch (e) {}
   }
 
-  let topScorer = null;
+  const showHighestScorer = t.show_highest_scorer === undefined || t.show_highest_scorer === null ? true : Boolean(Number(t.show_highest_scorer));
+  const showHighestJodi = t.show_highest_jodi === undefined || t.show_highest_jodi === null ? true : Boolean(Number(t.show_highest_jodi));
+
+  let rawTopScorer = null;
   try {
     const statisticsAwardsService = require('./statisticsAwardsService');
     const lb = await statisticsAwardsService.getTournamentPlayerLeaderboard(t.uuid || t.id, { page: 1, limit: 1 });
     const first = lb?.leaderboard?.[0];
     const topPts = Number(first?.pointsScored ?? first?.totalPoints ?? first?.points ?? 0);
     if (first && topPts > 0) {
-      topScorer = {
+      rawTopScorer = {
         ...first,
         pointsScored: topPts,
         totalPoints: topPts
+      };
+    }
+  } catch (e) {}
+
+  let rawTopJodi = null;
+  try {
+    const jodiRows = await db.query(
+      `SELECT pt.team_id AS teamId,
+              tm.name AS teamName,
+              pt.matches_played AS matchesPlayed,
+              COALESCE(pt.points_for, 0) AS pointsScored,
+              COALESCE(pt.points, 0) AS tablePoints
+       FROM points_table pt
+       JOIN teams tm ON pt.team_id = tm.id
+       WHERE pt.tournament_id = ?
+       ORDER BY COALESCE(pt.points_for, 0) DESC, COALESCE(pt.points, 0) DESC
+       LIMIT 1`,
+      [t.id]
+    );
+    const topTeam = jodiRows?.[0];
+    const jodiPts = Number(topTeam?.pointsScored ?? 0);
+    if (topTeam && jodiPts > 0) {
+      rawTopJodi = {
+        teamId: topTeam.teamId,
+        teamName: topTeam.teamName,
+        matchesPlayed: Number(topTeam.matchesPlayed ?? 0),
+        pointsScored: jodiPts,
+        tablePoints: Number(topTeam.tablePoints ?? 0)
       };
     }
   } catch (e) {}
@@ -2450,9 +2504,52 @@ async function getTournamentOverviewSummary(tournamentPublicId) {
     pointsPerPlayer,
     championName,
     runnerUpName,
-    topScorer,
+    showHighestScorer,
+    showHighestJodi,
+    topScorer: showHighestScorer ? rawTopScorer : null,
+    topJodi: showHighestJodi ? rawTopJodi : null,
     updatedAt: new Date().toISOString()
   };
+}
+
+async function updateTournamentHighlightVisibility(tournamentPublicId, payload = {}, user = null) {
+  await ensureHighlightVisibilityColumns();
+  const t = await resolveTournamentStrict(tournamentPublicId);
+  const role = String(user?.role || '').toUpperCase();
+  const isSuperAdmin = role === 'SUPER_ADMIN' || role === 'ADMIN';
+  const isCreator = Boolean(user?.id && Number(t.created_by) === Number(user.id));
+
+  if (!isSuperAdmin && !isCreator) {
+    const err = new Error('Only Super Admin or the Tournament Creator can update highlight visibility.');
+    err.statusCode = 403;
+    throw err;
+  }
+
+  const nextScorer = payload.showHighestScorer !== undefined
+    ? (payload.showHighestScorer ? 1 : 0)
+    : (t.show_highest_scorer === undefined ? 1 : Number(t.show_highest_scorer));
+  const nextJodi = payload.showHighestJodi !== undefined
+    ? (payload.showHighestJodi ? 1 : 0)
+    : (t.show_highest_jodi === undefined ? 1 : Number(t.show_highest_jodi));
+
+  await db.query(
+    'UPDATE tournaments SET show_highest_scorer = ?, show_highest_jodi = ? WHERE id = ?',
+    [nextScorer, nextJodi, t.id]
+  );
+
+  const summary = await getTournamentOverviewSummary(t.uuid || t.id);
+
+  try {
+    const { getIO } = require('./socketService');
+    const io = getIO();
+    if (io) {
+      const pubId = t.uuid || String(t.id);
+      io.to(`tournament:${pubId}`).emit('tournament:updated', { tournamentId: pubId, overviewSummary: summary });
+      io.to(`tournament:${t.id}`).emit('tournament:updated', { tournamentId: pubId, overviewSummary: summary });
+    }
+  } catch (e) {}
+
+  return summary;
 }
 
 module.exports = {
@@ -2477,5 +2574,6 @@ module.exports = {
   updateTournamentCourtColor,
   getTournamentDeleteImpact,
   deleteTournament,
-  getTournamentOverviewSummary
+  getTournamentOverviewSummary,
+  updateTournamentHighlightVisibility
 };
