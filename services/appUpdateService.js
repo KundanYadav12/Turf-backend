@@ -105,41 +105,8 @@ async function checkAppUpdate({ platform = 'android', currentVersion = '1.0.0', 
     }
   }
 
-  // 2. Check live Google Play Store version (plus optional env override)
-  if (normPlatform === 'android') {
-    const liveStoreVersion =
-      (await fetchPlayStoreVersion(PLAY_STORE_PACKAGE_ID)) ||
-      (process.env.PLAY_STORE_LATEST_VERSION ? String(process.env.PLAY_STORE_LATEST_VERSION).trim() : null);
-    const envBuild = parseInt(process.env.PLAY_STORE_LATEST_BUILD, 10) || 0;
-    const minStoreVersion = process.env.PLAY_STORE_MIN_VERSION || '1.0.0';
-
-    const storeVerHigher = liveStoreVersion && compareSemver(liveStoreVersion, safeVersion) > 0;
-    const storeBuildHigher = envBuild > 0 && envBuild > safeBuild;
-    const belowStoreMin = compareSemver(safeVersion, minStoreVersion) < 0;
-
-    if (storeVerHigher || storeBuildHigher || belowStoreMin) {
-      const targetVer = liveStoreVersion || safeVersion;
-      return {
-        hasUpdate: true,
-        updateType: 'NATIVE',
-        isMandatory: belowStoreMin,
-        currentVersion: safeVersion,
-        currentBuildNumber: safeBuild,
-        release: {
-          id: `playstore-${targetVer}-${envBuild || 0}`,
-          version: targetVer,
-          buildNumber: envBuild || safeBuild + 1,
-          title: 'Update Available on Google Play',
-          releaseNotes: 'A new version of ScoreAvenue is available on Google Play Store.\nTap Update to install the latest features and fixes.',
-          updateType: 'NATIVE',
-          isMandatory: belowStoreMin,
-          playStoreUrl: PLAY_STORE_URL
-        }
-      };
-    }
-  }
-
-  // 3. Fallback: Query latest PUBLISHED NATIVE release in DB (ignores old web OTA popups)
+  // 2. Query latest PUBLISHED NATIVE (Play Store) release enabled by Superadmin.
+  // Default is OFF when no PUBLISHED NATIVE release exists.
   const releases = await db.query(`
     SELECT * FROM app_releases 
     WHERE status = 'PUBLISHED' 
@@ -160,11 +127,11 @@ async function checkAppUpdate({ platform = 'android', currentVersion = '1.0.0', 
 
   const latest = releases[0];
   const isVersionHigher = compareSemver(latest.version, safeVersion) > 0;
-  const isBuildHigher = latest.build_number > safeBuild;
   const isBelowMin = compareSemver(safeVersion, latest.min_app_version || '1.0.0') < 0;
 
-  // An update is available if the latest version is greater OR same version with higher build number
-  const hasUpdate = (isVersionHigher || (compareSemver(latest.version, safeVersion) === 0 && isBuildHigher)) || isBelowMin;
+  // Only show popup if user's installed version is strictly older than the published version (or below min_app_version).
+  // If user already has the same version (or newer), do NOT show the popup.
+  const hasUpdate = isVersionHigher || isBelowMin;
 
   if (!hasUpdate) {
     return {
@@ -177,14 +144,11 @@ async function checkAppUpdate({ platform = 'android', currentVersion = '1.0.0', 
     };
   }
 
-  // If client's current version is below minimum supported native version,
-  // it MUST be a native update and MUST be mandatory!
-  const effectiveUpdateType = isBelowMin ? 'NATIVE' : latest.update_type;
   const effectiveMandatory = Boolean(latest.is_mandatory || isBelowMin);
 
   return {
     hasUpdate: true,
-    updateType: effectiveUpdateType, // 'OTA' or 'NATIVE'
+    updateType: 'NATIVE',
     isMandatory: effectiveMandatory,
     currentVersion: safeVersion,
     currentBuildNumber: safeBuild,
@@ -194,15 +158,13 @@ async function checkAppUpdate({ platform = 'android', currentVersion = '1.0.0', 
       id: latest.id,
       version: latest.version,
       buildNumber: latest.build_number,
-      title: latest.title,
+      title: latest.title || 'Update Available on Google Play',
       releaseNotes: latest.release_notes,
-      updateType: effectiveUpdateType,
+      updateType: 'NATIVE',
       minAppVersion: latest.min_app_version,
       isMandatory: effectiveMandatory,
       bundleUrl: latest.bundle_url,
-      apkUrl: latest.apk_url,
-      bundleHash: latest.bundle_hash,
-      bundleSizeBytes: latest.bundle_size_bytes,
+      playStoreUrl: PLAY_STORE_URL,
       publishedAt: latest.published_at
     }
   };
@@ -473,14 +435,11 @@ async function createRelease({
 
   const publishedAt = safeStatus === 'PUBLISHED' ? new Date() : null;
 
-  // Smart fallbacks to existing static files if none uploaded
+  // Smart fallbacks: OTA uses bundle if present; NATIVE always points to Google Play Store
   let finalBundleUrl = bundleUrl || null;
-  let finalApkUrl = apkUrl || null;
+  let finalApkUrl = safeType === 'NATIVE' ? PLAY_STORE_URL : (apkUrl || null);
   if (safeType === 'OTA' && !finalBundleUrl && fs.existsSync(path.join(__dirname, '../uploads/mobile-updates/turf-ota-bundle.hbc'))) {
     finalBundleUrl = '/uploads/mobile-updates/turf-ota-bundle.hbc';
-  }
-  if (safeType === 'NATIVE' && !finalApkUrl && fs.existsSync(path.join(__dirname, '../uploads/mobile-updates/app-release.apk'))) {
-    finalApkUrl = '/uploads/mobile-updates/app-release.apk';
   }
 
   const result = await db.query(`
@@ -542,15 +501,12 @@ async function updateRelease(id, updateData = {}, user = null) {
   const status = updateData.status || current.status;
 
   let bundleUrl = updateData.bundleUrl !== undefined ? updateData.bundleUrl : current.bundle_url;
-  let apkUrl = updateData.apkUrl !== undefined ? updateData.apkUrl : current.apk_url;
+  let apkUrl = updateType === 'NATIVE' ? PLAY_STORE_URL : (updateData.apkUrl !== undefined ? updateData.apkUrl : current.apk_url);
   let bundleHash = updateData.bundleHash || current.bundle_hash;
   let bundleSizeBytes = updateData.bundleSizeBytes || current.bundle_size_bytes;
 
   if (updateType === 'OTA' && !bundleUrl && fs.existsSync(path.join(__dirname, '../uploads/mobile-updates/turf-ota-bundle.hbc'))) {
     bundleUrl = '/uploads/mobile-updates/turf-ota-bundle.hbc';
-  }
-  if (updateType === 'NATIVE' && !apkUrl && fs.existsSync(path.join(__dirname, '../uploads/mobile-updates/app-release.apk'))) {
-    apkUrl = '/uploads/mobile-updates/app-release.apk';
   }
 
   await db.query(`
@@ -594,9 +550,9 @@ async function publishRelease(id, user = null) {
     throw { statusCode: 400, message: 'Cannot publish OTA update without an uploaded bundle package.' };
   }
 
-  // If NATIVE, verify download link or APK is present
-  if (rel.update_type === 'NATIVE' && !rel.apk_url) {
-    throw { statusCode: 400, message: 'Cannot publish Native release without an APK file or download URL.' };
+  // Ensure NATIVE releases always point to the official Google Play Store listing
+  if (rel.update_type === 'NATIVE' && rel.apk_url !== PLAY_STORE_URL) {
+    await db.query('UPDATE app_releases SET apk_url = ? WHERE id = ?', [PLAY_STORE_URL, id]);
   }
 
   await db.query(`
@@ -698,15 +654,15 @@ async function broadcastUpdateNotification(release) {
         minAppVersion: release.min_app_version,
         isMandatory: Boolean(release.is_mandatory),
         bundleUrl: release.bundle_url,
-        apkUrl: release.apk_url,
+        playStoreUrl: PLAY_STORE_URL,
         bundleHash: release.bundle_hash,
         publishedAt: release.published_at
       });
     }
 
     // Insert broadcast notification into notifications table for active mobile app users
-    const notifTitle = `Turf App Update v${release.version} Available`;
-    const notifMessage = `${release.title} - ${release.update_type === 'OTA' ? 'Instant Update Ready' : 'New APK Release Available'}`;
+    const notifTitle = `ScoreAvenue App Update v${release.version} Available`;
+    const notifMessage = `${release.title} - ${release.update_type === 'OTA' ? 'Instant Update Ready' : 'New Play Store Update Available'}`;
     const metadata = JSON.stringify({
       releaseId: release.id,
       version: release.version,
