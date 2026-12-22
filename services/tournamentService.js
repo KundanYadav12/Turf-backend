@@ -2469,12 +2469,12 @@ async function getTournamentOverviewSummary(tournamentPublicId) {
       `SELECT pt.team_id AS teamId,
               tm.name AS teamName,
               pt.matches_played AS matchesPlayed,
-              COALESCE(pt.points_for, 0) AS pointsScored,
+              COALESCE(pt.points_scored, 0) AS pointsScored,
               COALESCE(pt.points, 0) AS tablePoints
        FROM points_table pt
        JOIN teams tm ON pt.team_id = tm.id
        WHERE pt.tournament_id = ?
-       ORDER BY COALESCE(pt.points_for, 0) DESC, COALESCE(pt.points, 0) DESC
+       ORDER BY COALESCE(pt.points_scored, 0) DESC, COALESCE(pt.points, 0) DESC
        LIMIT 1`,
       [t.id]
     );
