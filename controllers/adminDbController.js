@@ -105,26 +105,49 @@ async function getTableRows(req, res, next) {
 
     let whereSql = '';
     const params = [];
+    const isTournamentsTable = tableName === 'tournaments';
     if (search) {
       const likeTerm = `%${search}%`;
+      const aliasPrefix = isTournamentsTable ? 't.' : '';
       const clauses = columns.slice(0, 8).map((c) => {
         params.push(likeTerm);
-        return `CAST(\`${c.name}\` AS CHAR) LIKE ?`;
+        return `CAST(${aliasPrefix}\`${c.name}\` AS CHAR) LIKE ?`;
       });
+      if (isTournamentsTable) {
+        params.push(likeTerm, likeTerm);
+        clauses.push('CAST(u.full_name AS CHAR) LIKE ?', 'CAST(u.phone AS CHAR) LIKE ?');
+      }
       if (clauses.length > 0) {
         whereSql = `WHERE (${clauses.join(' OR ')})`;
       }
     }
 
-    const countRows = await db.query(`SELECT COUNT(*) as cnt FROM \`${tableName}\` ${whereSql}`, params);
+    const countSql = isTournamentsTable
+      ? `SELECT COUNT(*) as cnt FROM \`tournaments\` t LEFT JOIN \`users\` u ON t.created_by = u.id ${whereSql}`
+      : `SELECT COUNT(*) as cnt FROM \`${tableName}\` ${whereSql}`;
+    const countRows = await db.query(countSql, params);
     const total = Number(countRows?.[0]?.cnt || 0);
 
     const hasPk = columns.some((c) => c.name === pkCol);
-    const orderSql = hasPk ? `ORDER BY \`${pkCol}\` DESC` : '';
-    const rows = await db.query(
-      `SELECT * FROM \`${tableName}\` ${whereSql} ${orderSql} LIMIT ${limit} OFFSET ${offset}`,
-      params
-    );
+    const orderSql = hasPk
+      ? `ORDER BY ${isTournamentsTable ? 't.' : ''}\`${pkCol}\` DESC`
+      : '';
+    const selectSql = isTournamentsTable
+      ? `SELECT t.*, u.full_name AS user_name, u.phone AS user_phone FROM \`tournaments\` t LEFT JOIN \`users\` u ON t.created_by = u.id ${whereSql} ${orderSql} LIMIT ${limit} OFFSET ${offset}`
+      : `SELECT * FROM \`${tableName}\` ${whereSql} ${orderSql} LIMIT ${limit} OFFSET ${offset}`;
+    const rows = await db.query(selectSql, params);
+
+    let responseColumns = columns;
+    if (isTournamentsTable) {
+      const nameIdx = columns.findIndex((c) => c.name === 'name');
+      const insertAt = nameIdx >= 0 ? nameIdx + 1 : columns.length;
+      responseColumns = [
+        ...columns.slice(0, insertAt),
+        { name: 'user_name', type: 'varchar (creator)', nullable: true, isPrimary: false, autoIncrement: false, readOnlyVirtual: true },
+        { name: 'user_phone', type: 'varchar (creator)', nullable: true, isPrimary: false, autoIncrement: false, readOnlyVirtual: true },
+        ...columns.slice(insertAt)
+      ];
+    }
 
     res.json({
       success: true,
@@ -132,7 +155,7 @@ async function getTableRows(req, res, next) {
         tableName,
         connection: db.getConnectionInfo(),
         primaryKey: pkCol,
-        columns,
+        columns: responseColumns,
         rows: rows || [],
         pagination: {
           page,
