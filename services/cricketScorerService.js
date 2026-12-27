@@ -1058,36 +1058,70 @@ const recordDelivery = async ({
     }
 
     // 14. Persist to Relational Tables
-    // Save to cricket_balls
-    const [ballIns] = await conn.query(
-      `INSERT INTO cricket_balls 
-        (over_id, match_id, innings_id, ball_number, striker_id, non_striker_id, bowler_id, 
-         runs_scored, is_wide, is_no_ball, is_bye, is_leg_bye, is_wicket, wicket_type, 
-         dismissed_player_id, extra_runs, is_power_ball, bonus_runs, penalty_runs, commentary)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        overId,
-        matchInfo.id,
-        inningsId,
-        state.legalBallsInOver,
-        state.striker.id,
-        state.nonStriker.id,
-        state.bowler.id,
-        batterRuns,
-        isWide ? 1 : 0,
-        isNoBall ? 1 : 0,
-        isBye ? 1 : 0,
-        isLegBye ? 1 : 0,
-        isWicket ? 1 : 0,
-        wicketType || null,
-        dismissedPlayerId || null,
-        extraRunsAdded,
-        isPowerBall ? 1 : 0,
-        bonusRuns,
-        penaltyRuns,
-        autoCommentary
-      ]
-    );
+    // Save to cricket_balls (with graceful fallback if optional Power Ball columns aren't in DB yet)
+    let ballIns;
+    try {
+      [ballIns] = await conn.query(
+        `INSERT INTO cricket_balls 
+          (over_id, match_id, innings_id, ball_number, striker_id, non_striker_id, bowler_id, 
+           runs_scored, is_wide, is_no_ball, is_bye, is_leg_bye, is_wicket, wicket_type, 
+           dismissed_player_id, extra_runs, is_power_ball, bonus_runs, penalty_runs, commentary)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          overId,
+          matchInfo.id,
+          inningsId,
+          state.legalBallsInOver,
+          state.striker.id,
+          state.nonStriker.id,
+          state.bowler.id,
+          batterRuns,
+          isWide ? 1 : 0,
+          isNoBall ? 1 : 0,
+          isBye ? 1 : 0,
+          isLegBye ? 1 : 0,
+          isWicket ? 1 : 0,
+          wicketType || null,
+          dismissedPlayerId || null,
+          extraRunsAdded,
+          isPowerBall ? 1 : 0,
+          bonusRuns,
+          penaltyRuns,
+          autoCommentary
+        ]
+      );
+    } catch (insertErr) {
+      if (insertErr && (insertErr.code === 'ER_BAD_FIELD_ERROR' || String(insertErr.message || '').includes('Unknown column'))) {
+        [ballIns] = await conn.query(
+          `INSERT INTO cricket_balls 
+            (over_id, match_id, innings_id, ball_number, striker_id, non_striker_id, bowler_id, 
+             runs_scored, is_wide, is_no_ball, is_bye, is_leg_bye, is_wicket, wicket_type, 
+             dismissed_player_id, extra_runs, commentary)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            overId,
+            matchInfo.id,
+            inningsId,
+            state.legalBallsInOver,
+            state.striker.id,
+            state.nonStriker.id,
+            state.bowler.id,
+            batterRuns,
+            isWide ? 1 : 0,
+            isNoBall ? 1 : 0,
+            isBye ? 1 : 0,
+            isLegBye ? 1 : 0,
+            isWicket ? 1 : 0,
+            wicketType || null,
+            dismissedPlayerId || null,
+            extraRunsAdded,
+            autoCommentary
+          ]
+        );
+      } else {
+        throw insertErr;
+      }
+    }
 
     // Save to score_events
     await conn.query(
