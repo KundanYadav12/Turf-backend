@@ -44,13 +44,15 @@ async function searchUsers(req, res, next) {
     }
 
     const cleanQ = q.trim();
-    const isPhoneQuery = /^\+?[0-9]{5,15}$/.test(cleanQ);
+    const digitsOnly = cleanQ.replace(/\D/g, '');
+    const isPhoneQuery = digitsOnly.length >= 2;
 
     let sql = `
       SELECT 
         u.id, 
         u.full_name, 
         u.username, 
+        u.phone,
         u.profile_photo, 
         u.city, 
         u.primary_sport_slug, 
@@ -66,7 +68,7 @@ async function searchUsers(req, res, next) {
         AND (
         LOWER(u.username) LIKE ? 
         OR LOWER(u.full_name) LIKE ?
-        ${isPhoneQuery ? 'OR u.phone = ?' : ''}
+        ${isPhoneQuery ? 'OR u.phone LIKE ? OR REPLACE(REPLACE(REPLACE(u.phone, " ", ""), "-", ""), "+", "") LIKE ?' : ''}
       )
       GROUP BY u.id
       ORDER BY 
@@ -82,7 +84,9 @@ async function searchUsers(req, res, next) {
     const term = `%${cleanQ.toLowerCase()}%`;
     const exact = cleanQ.toLowerCase();
     const params = [term, term];
-    if (isPhoneQuery) params.push(cleanQ);
+    if (isPhoneQuery) {
+      params.push(`%${cleanQ}%`, `%${digitsOnly}%`);
+    }
     params.push(exact, `${exact}%`, safeLimit);
 
     const rows = await db.query(sql, params);
@@ -90,7 +94,9 @@ async function searchUsers(req, res, next) {
     const formatted = rows.map(r => ({
       id: r.id,
       fullName: r.full_name,
+      full_name: r.full_name,
       username: r.username || `user_${r.id}`,
+      phone: r.phone || null,
       profilePhoto: r.profile_photo || null,
       city: r.city || null,
       primarySport: r.primary_sport_slug || 'cricket',

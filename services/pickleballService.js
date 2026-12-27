@@ -223,31 +223,13 @@ const addTeamToTournament = async (tournamentId, { teamId, name, logoUrl, groupN
     [tournament.id, internalTeamId, groupName || 'Group 1']
   );
 
-  // 7. Add roster players if custom players passed
+  // 7. Keep roster empty on team creation (users add registered players explicitly)
   const existingMembers = await db.query(
     'SELECT id FROM team_members WHERE team_id = ?',
     [internalTeamId]
   );
 
-  let finalRosterCount = existingMembers ? existingMembers.length : 0;
-
-  if (Array.isArray(playerNames) && playerNames.length > 0) {
-    const roster = playerNames;
-
-    for (let idx = 0; idx < roster.length; idx++) {
-      const pName = typeof roster[idx] === 'string' ? roster[idx].trim() : (roster[idx].name || `Player ${idx + 1}`);
-      const role = idx === 0 ? 'CAPTAIN' : (idx === 1 ? 'VICE_CAPTAIN' : 'PLAYER');
-      const isCap = idx === 0 ? 1 : 0;
-      const isViceCap = idx === 1 ? 1 : 0;
-      const pRole = typeof roster[idx] === 'object' && (roster[idx].position || roster[idx].role) ? (roster[idx].position || roster[idx].role) : null;
-      await db.query(
-        `INSERT INTO team_members (team_id, user_id, player_name, role, jersey_number, is_captain, is_vice_captain, position)
-         VALUES (?, NULL, ?, ?, ?, ?, ?, ?)`,
-        [internalTeamId, pName, role, finalRosterCount + idx + 1, isCap, isViceCap, pRole]
-      );
-    }
-    finalRosterCount += roster.length;
-  }
+  const finalRosterCount = existingMembers ? existingMembers.length : 0;
 
   return {
     id: teamUuid,

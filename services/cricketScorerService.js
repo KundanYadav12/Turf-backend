@@ -78,19 +78,19 @@ const getScorerState = async (matchPublicId) => {
     currentInnings = inn || null;
   }
 
-  // Fetch team players for both sides
+  // Fetch team players for both sides (id = users.id for cricket_matches/cricket_overs FK)
   const playersA = await db.query(
-    `SELECT tm.id as member_id, tm.role, tm.jersey_number, u.id as user_id, u.full_name as name, u.profile_photo
+    `SELECT COALESCE(u.id, tm.id) as id, tm.id as member_id, tm.role, tm.jersey_number, u.id as user_id, COALESCE(u.full_name, tm.player_name) as name, u.profile_photo
      FROM team_members tm
-     JOIN users u ON tm.user_id = u.id
+     LEFT JOIN users u ON tm.user_id = u.id
      WHERE tm.team_id = ?`,
     [m.team_a_id]
   );
 
   const playersB = await db.query(
-    `SELECT tm.id as member_id, tm.role, tm.jersey_number, u.id as user_id, u.full_name as name, u.profile_photo
+    `SELECT COALESCE(u.id, tm.id) as id, tm.id as member_id, tm.role, tm.jersey_number, u.id as user_id, COALESCE(u.full_name, tm.player_name) as name, u.profile_photo
      FROM team_members tm
-     JOIN users u ON tm.user_id = u.id
+     LEFT JOIN users u ON tm.user_id = u.id
      WHERE tm.team_id = ?`,
     [m.team_b_id]
   );
@@ -380,13 +380,54 @@ const setupToss = async ({
   }
 
   return await db.transaction(async (conn) => {
-    // Determine batting & bowling teams
+    // Determine batting & bowling teams (support both integer team id and team uuid)
     const [mRows] = await conn.query('SELECT team_a_id, team_b_id FROM tournament_matches WHERE id = ?', [matchInfo.id]);
     const m = mRows[0];
-    const tossWinner = parseInt(tossWinnerTeamId, 10);
-    const otherTeam = tossWinner === m.team_a_id ? m.team_b_id : m.team_a_id;
+    let tossWinner = null;
+    const rawWinner = String(tossWinnerTeamId || '').trim();
+    if (/^\d+$/.test(rawWinner)) {
+      tossWinner = parseInt(rawWinner, 10);
+    } else if (rawWinner) {
+      const [tRows] = await conn.query('SELECT id FROM teams WHERE uuid = ? LIMIT 1', [rawWinner]);
+      if (tRows && tRows.length > 0) tossWinner = Number(tRows[0].id);
+    }
+    if (!tossWinner || (tossWinner !== Number(m.team_a_id) && tossWinner !== Number(m.team_b_id))) {
+      tossWinner = Number(m.team_a_id);
+    }
+    const otherTeam = tossWinner === Number(m.team_a_id) ? Number(m.team_b_id) : Number(m.team_a_id);
     const battingTeamId = tossDecision === 'BAT' ? tossWinner : otherTeam;
     const bowlingTeamId = tossDecision === 'BAT' ? otherTeam : tossWinner;
+
+    const resolveUserId = async (rawVal, teamId) => {
+      const s = String(rawVal || '').trim();
+      if (!s) return null;
+      if (/^\d+$/.test(s)) {
+        const num = parseInt(s, 10);
+        const [rows] = await conn.query(
+          `SELECT tm.user_id FROM team_members tm
+           WHERE tm.team_id = ? AND (tm.user_id = ? OR tm.id = ?) AND tm.user_id IS NOT NULL
+           ORDER BY (tm.user_id = ?) DESC
+           LIMIT 1`,
+          [teamId, num, num, num]
+        );
+        return rows && rows.length > 0 ? Number(rows[0].user_id) : num;
+      }
+      const [rows] = await conn.query(
+        `SELECT tm.user_id FROM team_members tm
+         LEFT JOIN users u ON tm.user_id = u.id
+         WHERE tm.team_id = ? AND (tm.player_name = ? OR u.full_name = ?) AND tm.user_id IS NOT NULL
+         LIMIT 1`,
+        [teamId, s, s]
+      );
+      return rows && rows.length > 0 ? Number(rows[0].user_id) : null;
+    };
+
+    const resolvedStrikerId = await resolveUserId(strikerId, battingTeamId);
+    const resolvedNonStrikerId = await resolveUserId(nonStrikerId, battingTeamId);
+    const resolvedBowlerId = await resolveUserId(bowlerId, bowlingTeamId);
+    if (!resolvedStrikerId || !resolvedNonStrikerId || !resolvedBowlerId) {
+      throw { statusCode: 400, message: 'Invalid striker, non-striker, or bowler selection.' };
+    }
 
     // Create 1st Innings
     const [innResult] = await conn.query(
@@ -400,7 +441,7 @@ const setupToss = async ({
     const [overResult] = await conn.query(
       `INSERT INTO cricket_overs (innings_id, over_number, bowler_id, total_runs, wickets_in_over)
        VALUES (?, 1, ?, 0, 0)`,
-      [inningsId, bowlerId]
+      [inningsId, resolvedBowlerId]
     );
 
     // Ensure cricket_matches row exists, then update toss & innings config
@@ -409,7 +450,7 @@ const setupToss = async ({
       await conn.query(
         `INSERT INTO cricket_matches (match_id, toss_winner_team_id, toss_decision, total_overs, current_innings_id, striker_id, non_striker_id, current_bowler_id)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        [matchInfo.id, tossWinner, tossDecision, totalOvers, inningsId, strikerId, nonStrikerId, bowlerId]
+        [matchInfo.id, tossWinner, tossDecision, totalOvers, inningsId, resolvedStrikerId, resolvedNonStrikerId, resolvedBowlerId]
       );
     } else {
       await conn.query(
@@ -422,7 +463,7 @@ const setupToss = async ({
              non_striker_id = ?,
              current_bowler_id = ?
          WHERE match_id = ?`,
-        [tossWinner, tossDecision, totalOvers, inningsId, strikerId, nonStrikerId, bowlerId, matchInfo.id]
+        [tossWinner, tossDecision, totalOvers, inningsId, resolvedStrikerId, resolvedNonStrikerId, resolvedBowlerId, matchInfo.id]
       );
     }
 
