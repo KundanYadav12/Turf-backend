@@ -212,4 +212,14 @@ server.listen(PORT, '0.0.0.0', () => {
   } catch (err) {
     // Ignore
   }
+
+  // Auto-verify optional Power Ball columns on cricket_balls
+  try {
+    const { ensurePowerBallColumns } = require('./database/migrate_cricket_power_ball');
+    if (typeof ensurePowerBallColumns === 'function') {
+      ensurePowerBallColumns().catch(() => {});
+    }
+  } catch (err) {
+    // Ignore
+  }
 });
