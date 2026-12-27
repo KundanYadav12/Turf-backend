@@ -104,6 +104,20 @@ router.get('/:id', async (req, res, next) => {
   }
 });
 
+// 1b. GET /api/matches/:id/cricket-summary - CricHeroes-style Cricket Match Summary
+router.get('/:id/cricket-summary', async (req, res, next) => {
+  try {
+    const cricketInsightsService = require('../services/cricketInsightsService');
+    const data = await cricketInsightsService.getCricketMatchSummary(req.params.id);
+    if (!data) {
+      return res.status(404).json({ success: false, message: 'Cricket match summary not found.' });
+    }
+    res.json({ success: true, data });
+  } catch (error) {
+    next(error);
+  }
+});
+
 // 2. GET /api/matches/:id/events - Paginated Commentary / Ball events (Public / Viewers)
 router.get('/:id/events', async (req, res, next) => {
   try {

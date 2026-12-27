@@ -1,5 +1,12 @@
 const db = require('../config/database');
 const { broadcastTournamentMatchUpdate, broadcastMatchBallEvent, getIO } = require('./socketService');
+const {
+  extractPowerBallConfig,
+  getPowerBallInfo,
+  calculatePowerBallBallOutcome,
+  applyTeamScoreWithFloor,
+  formatPowerBallToastMessage
+} = require('../utils/powerBall');
 
 /**
  * Validates whether the authenticated user has permission to score the match.
@@ -38,7 +45,7 @@ const getScorerState = async (matchPublicId) => {
   const [m] = await db.query(
     `SELECT tm.id, tm.uuid as public_id, tm.match_number, tm.status, tm.scorer_id,
             tm.live_score_summary, tm.live_subtext, tm.sport_state, tm.result_summary,
-            t.id as tournament_id, t.uuid as tournament_public_id, t.name as tournament_name,
+            t.id as tournament_id, t.uuid as tournament_public_id, t.name as tournament_name, t.sport_config as tournament_sport_config,
             c.name as court_name, v.name as venue_name, v.city as venue_city,
             ta.id as team_a_id, ta.uuid as team_a_public_id, ta.name as team_a_name, ta.logo_url as team_a_logo,
             tb.id as team_b_id, tb.uuid as team_b_public_id, tb.name as team_b_name, tb.logo_url as team_b_logo
@@ -96,6 +103,16 @@ const getScorerState = async (matchPublicId) => {
     state = {};
   }
 
+  const powerBallConfig = extractPowerBallConfig(m.tournament_sport_config);
+  const currentOverNum = state.overNumber || (Math.floor(parseFloat(state.overs || 0)) + 1);
+  const legalCompleted = state.legalBallsInOver !== undefined ? state.legalBallsInOver : Math.round((parseFloat(state.overs || 0) % 1) * 10);
+  const nextBallSlot = legalCompleted >= 6 ? 1 : legalCompleted + 1;
+  const nextOverForDisplay = legalCompleted >= 6 ? currentOverNum + 1 : currentOverNum;
+  const nextPowerBallInfo = getPowerBallInfo(powerBallConfig, nextOverForDisplay, nextBallSlot, {
+    matchOvers: cm.total_overs || 20,
+    isSuperOver: Boolean(state.isSuperOver)
+  });
+
   // Calculate or reconstruct current match state
   const matchObj = {
     id: m.public_id,
@@ -109,6 +126,12 @@ const getScorerState = async (matchPublicId) => {
     tournament: {
       id: m.tournament_public_id,
       name: m.tournament_name
+    },
+    powerBallConfig,
+    nextPowerBallInfo: {
+      ...nextPowerBallInfo,
+      overNumber: nextOverForDisplay,
+      legalBallNumber: nextBallSlot
     },
     venue: {
       court: m.court_name,
@@ -380,19 +403,28 @@ const setupToss = async ({
       [inningsId, bowlerId]
     );
 
-    // Update cricket_matches
-    await conn.query(
-      `UPDATE cricket_matches 
-       SET toss_winner_team_id = ?,
-           toss_decision = ?,
-           total_overs = ?,
-           current_innings_id = ?,
-           striker_id = ?,
-           non_striker_id = ?,
-           current_bowler_id = ?
-       WHERE match_id = ?`,
-      [tossWinner, tossDecision, totalOvers, inningsId, strikerId, nonStrikerId, bowlerId, matchInfo.id]
-    );
+    // Ensure cricket_matches row exists, then update toss & innings config
+    const [existingCm] = await conn.query('SELECT id FROM cricket_matches WHERE match_id = ?', [matchInfo.id]);
+    if (!existingCm || existingCm.length === 0) {
+      await conn.query(
+        `INSERT INTO cricket_matches (match_id, toss_winner_team_id, toss_decision, total_overs, current_innings_id, striker_id, non_striker_id, current_bowler_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [matchInfo.id, tossWinner, tossDecision, totalOvers, inningsId, strikerId, nonStrikerId, bowlerId]
+      );
+    } else {
+      await conn.query(
+        `UPDATE cricket_matches 
+         SET toss_winner_team_id = ?,
+             toss_decision = ?,
+             total_overs = ?,
+             current_innings_id = ?,
+             striker_id = ?,
+             non_striker_id = ?,
+             current_bowler_id = ?
+         WHERE match_id = ?`,
+        [tossWinner, tossDecision, totalOvers, inningsId, strikerId, nonStrikerId, bowlerId, matchInfo.id]
+      );
+    }
 
     // Fetch player names for state
     const [strikerRows] = await conn.query('SELECT id, full_name FROM users WHERE id = ?', [strikerId]);
@@ -444,6 +476,10 @@ const setupToss = async ({
         economy: 0.0
       },
       currentOverBalls: [],
+      currentOverPowerBalls: [],
+      powerBallBonusTotal: 0,
+      powerBallPenaltyTotal: 0,
+      lastPowerBallEvent: null,
       extras: { wide: 0, noBall: 0, bye: 0, legBye: 0, penalty: 0, total: 0 },
       partnership: { runs: 0, balls: 0 },
       crr: '0.00',
@@ -519,12 +555,12 @@ const recordDelivery = async ({
   const isAuth = await checkScorerAuthorization(userId, userRole, matchInfo.id);
   if (!isAuth) throw { statusCode: 403, message: 'Unauthorized: You do not have permission to score this match.' };
 
-  return await db.transaction(async (conn) => {
+  const txResult = await db.transaction(async (conn) => {
     // 1. Lock match record
     const [matches] = await conn.query(
-      `SELECT tm.id, tm.uuid as public_id, tm.status, tm.tournament_id, tm.sport_state, tm.winner_team_id,
+      `SELECT tm.id, tm.uuid as public_id, tm.status, tm.tournament_id, tm.team_a_id, tm.team_b_id, tm.sport_state, tm.winner_team_id,
               c.total_overs, c.target_runs, c.current_innings_id, t.uuid as tournament_public_id,
-              t.name as tournament_name
+              t.name as tournament_name, t.sport_config as tournament_sport_config
        FROM tournament_matches tm
        JOIN tournaments t ON tm.tournament_id = t.id
        LEFT JOIN cricket_matches c ON tm.id = c.match_id
@@ -697,46 +733,40 @@ const recordDelivery = async ({
       throw { statusCode: 400, message: 'This over has completed (6 legal balls). Please switch bowler before recording next delivery.' };
     }
 
-    // 2. Determine Legal Ball, Team Runs, Bowler Runs, Batter Runs
+    // 2. Determine Legal Ball, Team Runs, Bowler Runs, Batter Runs (with Power Ball engine)
+    const powerBallConfig = extractPowerBallConfig(m.tournament_sport_config);
     const isWide = extraType === 'WIDE';
     const isNoBall = extraType === 'NO_BALL';
     const isBye = extraType === 'BYE';
     const isLegBye = extraType === 'LEG_BYE';
-    const isLegalBall = !isWide && !isNoBall;
 
-    let totalBallRuns = 0;
-    let batterRuns = 0;
-    let bowlerRunsCharged = 0;
-    let extraRunsAdded = 0;
+    const pbOutcome = calculatePowerBallBallOutcome({
+      config: powerBallConfig,
+      overNumber: state.overNumber || 1,
+      legalBallsCompletedInOver: state.legalBallsInOver || 0,
+      runsOffBat: runs,
+      extraRuns,
+      isWide,
+      isNoBall,
+      isBye,
+      isLegBye,
+      isWicket,
+      wicketType,
+      isSuperOver: Boolean(state.isSuperOver),
+      matchOvers: m.total_overs || 20
+    });
 
-    if (isWide) {
-      // 1 penalty run for wide + extra completed runs
-      const wideTotal = 1 + extraRuns;
-      totalBallRuns = wideTotal;
-      bowlerRunsCharged = wideTotal;
-      extraRunsAdded = wideTotal;
-      batterRuns = 0;
-    } else if (isNoBall) {
-      // 1 penalty run for no-ball + runs off the bat (or extra runs)
-      const nbExtra = 1;
-      batterRuns = runs;
-      totalBallRuns = nbExtra + runs + extraRuns;
-      bowlerRunsCharged = nbExtra + runs;
-      extraRunsAdded = nbExtra + extraRuns;
-    } else if (isBye || isLegBye) {
-      totalBallRuns = runs + extraRuns;
-      batterRuns = 0;
-      bowlerRunsCharged = 0; // Bowler is not charged for byes or leg-byes per standard cricket laws
-      extraRunsAdded = totalBallRuns;
-    } else {
-      // Clean off-the-bat delivery
-      batterRuns = runs;
-      totalBallRuns = runs;
-      bowlerRunsCharged = runs;
-      extraRunsAdded = 0;
-    }
+    const isLegalBall = pbOutcome.isLegalBall;
+    const batterRuns = pbOutcome.batterRuns;
+    const bowlerRunsCharged = pbOutcome.bowlerRunsConceded;
+    const extraRunsAdded = pbOutcome.extrasRuns;
+    const totalBallRuns = batterRuns + extraRunsAdded;
+    const bonusRuns = pbOutcome.bonusRuns;
+    const penaltyRuns = pbOutcome.penaltyRuns;
+    const isPowerBall = pbOutcome.isPowerBall;
+    const floorAtZero = powerBallConfig?.enabled ? powerBallConfig.floorAtZero !== false : true;
 
-    // 3. Update Batter Stats
+    // 3. Update Batter Stats (always 1x actual runs)
     state.striker.runs += batterRuns;
     if (isLegalBall) {
       state.striker.balls += 1;
@@ -751,8 +781,27 @@ const recordDelivery = async ({
       state.bowler.wickets += 1;
     }
 
-    // 5. Update Team Runs & Wickets
-    state.totalRuns += totalBallRuns;
+    // 5. Update Team Runs & Wickets (with Power Ball bonus/penalty & floorAtZero)
+    state.totalRuns = applyTeamScoreWithFloor(state.totalRuns, pbOutcome.rawTeamRunsDelta, floorAtZero);
+    state.powerBallBonusTotal = (state.powerBallBonusTotal || 0) + bonusRuns;
+    state.powerBallPenaltyTotal = (state.powerBallPenaltyTotal || 0) + penaltyRuns;
+    state.lastPowerBallEvent = isPowerBall
+      ? {
+          isPowerBall: true,
+          batterRuns,
+          bonusRuns,
+          penaltyRuns,
+          isWicket: Boolean(isWicket),
+          message: formatPowerBallToastMessage({
+            isPowerBall,
+            batterRuns,
+            bonusRuns,
+            penaltyRuns,
+            isWicket: Boolean(isWicket)
+          }),
+          timestamp: Date.now()
+        }
+      : null;
     if (isWicket) {
       state.wickets += 1;
     }
@@ -822,6 +871,21 @@ const recordDelivery = async ({
       }
     }
     state.currentOverBalls.push(ballSymbol);
+    if (!Array.isArray(state.currentOverPowerBalls)) state.currentOverPowerBalls = [];
+    state.currentOverPowerBalls.push(Boolean(isPowerBall));
+
+    // Compute next ball Power Ball preview
+    const nextOverNumPreview = overCompleted ? (state.overNumber || 1) + 1 : (state.overNumber || 1);
+    const nextLegalBallPreview = overCompleted ? 1 : (state.legalBallsInOver || 0) + 1;
+    const nextPbInfo = getPowerBallInfo(powerBallConfig, nextOverNumPreview, nextLegalBallPreview, {
+      matchOvers: m.total_overs || 20,
+      isSuperOver: Boolean(state.isSuperOver)
+    });
+    state.nextPowerBallInfo = {
+      ...nextPbInfo,
+      overNumber: nextOverNumPreview,
+      legalBallNumber: nextLegalBallPreview
+    };
 
     // 10. Handle Wicket Dismissal & New Batter
     if (isWicket) {
@@ -876,8 +940,8 @@ const recordDelivery = async ({
     }
 
     // 11. Strike Rotation Logic
-    // If odd runs completed (1, 3, 5), batters swap ends
-    const runningRuns = (isWide || isNoBall) ? extraRuns : runs;
+    // If odd runs completed (1, 3, 5), batters swap ends (includes runs off bat on No-Ball)
+    const runningRuns = isWide ? extraRuns : (runs + extraRuns);
     if (runningRuns % 2 === 1 && !isWicket) {
       const temp = state.striker;
       state.striker = state.nonStriker;
@@ -889,6 +953,23 @@ const recordDelivery = async ({
       const temp = state.striker;
       state.striker = state.nonStriker;
       state.nonStriker = temp;
+    }
+
+    // Sync striker, nonStriker & bowler back into battersList / bowlersList so scorecard is always accurate
+    if (Array.isArray(state.battersList)) {
+      [state.striker, state.nonStriker].forEach((activeBat) => {
+        if (!activeBat?.id) return;
+        const idx = state.battersList.findIndex((b) => Number(b.id) === Number(activeBat.id));
+        if (idx !== -1) {
+          state.battersList[idx] = { ...state.battersList[idx], ...activeBat };
+        }
+      });
+    }
+    if (Array.isArray(state.bowlersList) && state.bowler?.id) {
+      const bIdx = state.bowlersList.findIndex((b) => Number(b.id) === Number(state.bowler.id));
+      if (bIdx !== -1) {
+        state.bowlersList[bIdx] = { ...state.bowlersList[bIdx], ...state.bowler };
+      }
     }
 
     // 12. Calculate Run Rates (CRR, RRR)
@@ -905,15 +986,35 @@ const recordDelivery = async ({
     }
 
     // 13. Auto-generate Commentary Line
-    const autoCommentary = commentary || `${state.overs} ${state.bowler.name} to ${state.striker.name}: ${
-      isWicket ? `OUT! (${wicketType})` :
-      isWide ? `Wide ball (+${totalBallRuns} runs)` :
-      isNoBall ? `No ball (+${totalBallRuns} runs)` :
-      runs === 4 ? 'FOUR! Cracking shot through the boundary.' :
-      runs === 6 ? 'SIX! Massive hit towering over the ropes.' :
-      runs === 0 ? 'Dot ball. Defended cleanly.' :
-      `${runs} run${runs > 1 ? 's' : ''} taken.`
-    }`;
+    const battingTeamLabel = state.battingTeamName || 'Batting team';
+    let autoCommentary = commentary;
+    if (!autoCommentary) {
+      if (isPowerBall) {
+        if (isWicket && penaltyRuns > 0 && batterRuns > 0) {
+          autoCommentary = `POWER BALL: ${batterRuns + bonusRuns} runs and Wicket! ${battingTeamLabel} lose ${penaltyRuns} runs (${wicketType || 'Out'}).`;
+        } else if (isWicket && penaltyRuns > 0) {
+          autoCommentary = `POWER BALL: Wicket! ${battingTeamLabel} lose ${penaltyRuns} runs (${wicketType || 'Out'}).`;
+        } else if (batterRuns === 6) {
+          autoCommentary = `POWER BALL: Six! ${batterRuns + bonusRuns} runs for ${battingTeamLabel}`;
+        } else if (batterRuns === 4) {
+          autoCommentary = `POWER BALL: Four! ${batterRuns + bonusRuns} runs for ${battingTeamLabel}`;
+        } else if (batterRuns > 0) {
+          autoCommentary = `POWER BALL: ${batterRuns + bonusRuns} runs for ${battingTeamLabel} (${batterRuns} off bat + ${bonusRuns} bonus).`;
+        } else {
+          autoCommentary = `POWER BALL: Dot ball! No bonus or penalty.`;
+        }
+      } else {
+        autoCommentary = `${state.overs} ${state.bowler.name} to ${state.striker.name}: ${
+          isWicket ? `OUT! (${wicketType})` :
+          isWide ? `Wide ball (+${totalBallRuns} runs)` :
+          isNoBall ? `No ball (+${totalBallRuns} runs)` :
+          runs === 4 ? 'FOUR! Cracking shot through the boundary.' :
+          runs === 6 ? 'SIX! Massive hit towering over the ropes.' :
+          runs === 0 ? 'Dot ball. Defended cleanly.' :
+          `${runs} run${runs > 1 ? 's' : ''} taken.`
+        }`;
+      }
+    }
 
     // 14. Persist to Relational Tables
     // Save to cricket_balls
@@ -921,8 +1022,8 @@ const recordDelivery = async ({
       `INSERT INTO cricket_balls 
         (over_id, match_id, innings_id, ball_number, striker_id, non_striker_id, bowler_id, 
          runs_scored, is_wide, is_no_ball, is_bye, is_leg_bye, is_wicket, wicket_type, 
-         dismissed_player_id, extra_runs, commentary)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         dismissed_player_id, extra_runs, is_power_ball, bonus_runs, penalty_runs, commentary)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         overId,
         matchInfo.id,
@@ -940,6 +1041,9 @@ const recordDelivery = async ({
         wicketType || null,
         dismissedPlayerId || null,
         extraRunsAdded,
+        isPowerBall ? 1 : 0,
+        bonusRuns,
+        penaltyRuns,
         autoCommentary
       ]
     );
@@ -1025,13 +1129,16 @@ const recordDelivery = async ({
       await conn.query('UPDATE cricket_innings SET is_completed = 1 WHERE id = ?', [m.current_innings_id]);
     }
 
-    // 16. Update Tournament Matches
+    // 16. Update Tournament Matches (including team_a_score / team_b_score for standings & overview)
+    const isTeamABatting = Number(state.battingTeamId) === Number(m.team_a_id);
     await conn.query(
       `UPDATE tournament_matches 
        SET live_score_summary = ?,
            live_subtext = ?,
            sport_state = ?,
            status = ?,
+           team_a_score = IF(?, ?, team_a_score),
+           team_b_score = IF(?, ?, team_b_score),
            winner_team_id = COALESCE(?, winner_team_id),
            result_summary = COALESCE(?, result_summary)
        WHERE id = ?`,
@@ -1040,25 +1147,15 @@ const recordDelivery = async ({
         subtext,
         JSON.stringify(state),
         matchStatus,
+        isTeamABatting ? 1 : 0,
+        state.totalRuns,
+        !isTeamABatting ? 1 : 0,
+        state.totalRuns,
         winnerTeamId,
         resultSummary,
         matchInfo.id
       ]
     );
-
-    // Update Tournament points_table & recalculate authoritative standings (NRR, points, etc.) if match completed
-    if (matchStatus === 'COMPLETED' && m.tournament_id) {
-      try {
-        const { recalculateStandings, advanceKnockoutWinner } = require('./tournamentEngineService');
-        await recalculateStandings(m.tournament_id, { force: true });
-        if (winnerTeamId) {
-          const loserTeamId = m.team_a_id === winnerTeamId ? m.team_b_id : m.team_a_id;
-          await advanceKnockoutWinner(matchInfo.id, winnerTeamId, loserTeamId);
-        }
-      } catch (err) {
-        console.error('Error recalculating standings on cricket match complete in recordBall:', err);
-      }
-    }
 
     // 17. Broadcast live events
     broadcastTournamentMatchUpdate(m.tournament_public_id, {
@@ -1091,9 +1188,30 @@ const recordDelivery = async ({
       overCompleted,
       scoreSummary,
       subtext,
-      state
+      state,
+      _postCommit: {
+        matchStatus,
+        tournamentId: m.tournament_id,
+        winnerTeamId,
+        loserTeamId: winnerTeamId ? (m.team_a_id === winnerTeamId ? m.team_b_id : m.team_a_id) : null
+      }
     };
   });
+
+  if (txResult._postCommit?.matchStatus === 'COMPLETED' && txResult._postCommit?.tournamentId) {
+    try {
+      const { recalculateStandings, advanceKnockoutWinner } = require('./tournamentEngineService');
+      await recalculateStandings(txResult._postCommit.tournamentId, { force: true });
+      if (txResult._postCommit.winnerTeamId) {
+        await advanceKnockoutWinner(matchInfo.id, txResult._postCommit.winnerTeamId, txResult._postCommit.loserTeamId);
+      }
+    } catch (err) {
+      console.error('Error recalculating standings on cricket match complete:', err);
+    }
+  }
+
+  delete txResult._postCommit;
+  return txResult;
 };
 
 /**
@@ -1106,7 +1224,7 @@ const switchBowler = async ({ matchPublicId, nextBowlerId, userId, userRole }) =
   const isAuth = await checkScorerAuthorization(userId, userRole, matchInfo.id);
   if (!isAuth) throw { statusCode: 403, message: 'Unauthorized' };
 
-  return await db.transaction(async (conn) => {
+  const txResult = await db.transaction(async (conn) => {
     const [matches] = await conn.query(
       `SELECT tm.sport_state, cm.current_innings_id
        FROM tournament_matches tm
@@ -1139,7 +1257,9 @@ const switchBowler = async ({ matchPublicId, nextBowlerId, userId, userRole }) =
     state.currentOverId = newOver.insertId;
     state.legalBallsInOver = 0;
     state.currentOverBalls = [];
+    state.currentOverPowerBalls = [];
     state.overCompleted = false;
+    state.lastPowerBallEvent = null;
 
     // Find bowler in existing list or add
     let bEntry = (state.bowlersList || []).find(b => b.id === nextBowler.id);
@@ -1176,7 +1296,7 @@ const undoLastDelivery = async ({ matchPublicId, userId, userRole }) => {
   const isAuth = await checkScorerAuthorization(userId, userRole, matchInfo.id);
   if (!isAuth) throw { statusCode: 403, message: 'Unauthorized' };
 
-  return await db.transaction(async (conn) => {
+  const txResult = await db.transaction(async (conn) => {
     // 1. Fetch latest delivery
     const [latestBallRows] = await conn.query(
       `SELECT * FROM cricket_balls WHERE match_id = ? ORDER BY id DESC LIMIT 1`,
@@ -1212,16 +1332,62 @@ const undoLastDelivery = async ({ matchPublicId, userId, userRole }) => {
     }
 
     if (!restoredState) {
-      // Reconstruct fresh from scratch or reset to 0
+      // Undoing the very first ball of the innings: reset innings state cleanly to 0/0 (0.0 ov)
       const [matchesRows] = await conn.query('SELECT sport_state FROM tournament_matches WHERE id = ?', [matchInfo.id]);
       restoredState = typeof matchesRows[0].sport_state === 'string' ? JSON.parse(matchesRows[0].sport_state) : matchesRows[0].sport_state;
-      restoredState.totalRuns = Math.max(0, restoredState.totalRuns - (latestBall.runs_scored + latestBall.extra_runs));
-      if (latestBall.is_wicket) restoredState.wickets = Math.max(0, restoredState.wickets - 1);
-      if (restoredState.currentOverBalls.length > 0) restoredState.currentOverBalls.pop();
+      restoredState.totalRuns = 0;
+      restoredState.wickets = 0;
+      restoredState.overs = '0.0';
+      restoredState.legalBallsInOver = 0;
+      restoredState.overCompleted = false;
+      restoredState.currentOverBalls = [];
+      restoredState.currentOverPowerBalls = [];
+      restoredState.powerBallBonusTotal = 0;
+      restoredState.powerBallPenaltyTotal = 0;
+      restoredState.lastPowerBallEvent = null;
+      restoredState.nextPowerBallInfo = null;
+      restoredState.crr = '0.00';
+      restoredState.extras = { wide: 0, noBall: 0, bye: 0, legBye: 0, total: 0 };
+      restoredState.partnership = { runs: 0, balls: 0 };
+      restoredState.fallOfWickets = [];
+      const resetBat = (b) => b ? { ...b, runs: 0, balls: 0, fours: 0, sixes: 0, strikeRate: 0.0, isOut: false, dismissal: 'Not Out' } : b;
+      const resetBowl = (b) => b ? { ...b, overs: '0.0', maidens: 0, runs: 0, wickets: 0, economy: 0.0 } : b;
+      restoredState.striker = resetBat(restoredState.striker);
+      restoredState.nonStriker = resetBat(restoredState.nonStriker);
+      restoredState.bowler = resetBowl(restoredState.bowler);
+      if (Array.isArray(restoredState.battersList)) {
+        restoredState.battersList = restoredState.battersList.map(resetBat);
+      }
+      if (Array.isArray(restoredState.bowlersList)) {
+        restoredState.bowlersList = restoredState.bowlersList.map(resetBowl);
+      }
     }
 
-    const [statusRows] = await conn.query('SELECT status, tournament_id FROM tournament_matches WHERE id = ?', [matchInfo.id]);
+    // Revert relational cricket_overs & cricket_innings so Points Table / NRR stay accurate
+    if (latestBall.over_id) {
+      await conn.query(
+        `UPDATE cricket_overs
+         SET total_runs = GREATEST(0, total_runs - ?),
+             wickets_in_over = GREATEST(0, wickets_in_over - ?)
+         WHERE id = ?`,
+        [(latestBall.runs_scored || 0) + (latestBall.extra_runs || 0), latestBall.is_wicket ? 1 : 0, latestBall.over_id]
+      );
+    }
+    if (latestBall.innings_id) {
+      await conn.query(
+        `UPDATE cricket_innings
+         SET total_runs = ?,
+             total_wickets = ?,
+             total_overs_bowled = ?,
+             is_completed = 0
+         WHERE id = ?`,
+        [restoredState.totalRuns || 0, restoredState.wickets || 0, parseFloat(restoredState.overs || '0.0'), latestBall.innings_id]
+      );
+    }
+
+    const [statusRows] = await conn.query('SELECT status, tournament_id, team_a_id, team_b_id FROM tournament_matches WHERE id = ?', [matchInfo.id]);
     const wasCompleted = statusRows && statusRows[0] && statusRows[0].status === 'COMPLETED';
+    const isTeamABatting = statusRows?.[0] && Number(restoredState.battingTeamId) === Number(statusRows[0].team_a_id);
 
     const newSummary = `${restoredState.totalRuns}/${restoredState.wickets} (${restoredState.overs} ov)`;
     await conn.query(
@@ -1229,20 +1395,21 @@ const undoLastDelivery = async ({ matchPublicId, userId, userRole }) => {
        SET live_score_summary = ?,
            sport_state = ?,
            status = 'LIVE',
+           team_a_score = IF(?, ?, team_a_score),
+           team_b_score = IF(?, ?, team_b_score),
            winner_team_id = NULL,
            result_summary = NULL
        WHERE id = ?`,
-      [newSummary, JSON.stringify(restoredState), matchInfo.id]
+      [
+        newSummary,
+        JSON.stringify(restoredState),
+        isTeamABatting ? 1 : 0,
+        restoredState.totalRuns || 0,
+        !isTeamABatting ? 1 : 0,
+        restoredState.totalRuns || 0,
+        matchInfo.id
+      ]
     );
-
-    if (wasCompleted && statusRows[0]?.tournament_id) {
-      try {
-        const { recalculateStandings } = require('./tournamentEngineService');
-        await recalculateStandings(statusRows[0].tournament_id, { force: true });
-      } catch (e) {
-        console.warn('Failed to recalculate standings on cricket undo:', e);
-      }
-    }
 
     // Log in score_corrections
     await conn.query(
@@ -1264,9 +1431,24 @@ const undoLastDelivery = async ({ matchPublicId, userId, userRole }) => {
     return {
       success: true,
       message: 'Delivery successfully undone.',
-      state: restoredState
+      state: restoredState,
+      _wasCompleted: wasCompleted,
+      _tournamentId: statusRows?.[0]?.tournament_id || null
     };
   });
+
+  if (txResult._wasCompleted && txResult._tournamentId) {
+    try {
+      const { recalculateStandings } = require('./tournamentEngineService');
+      await recalculateStandings(txResult._tournamentId, { force: true });
+    } catch (e) {
+      console.warn('Failed to recalculate standings on cricket undo:', e);
+    }
+  }
+
+  delete txResult._wasCompleted;
+  delete txResult._tournamentId;
+  return txResult;
 };
 
 /**
@@ -1286,7 +1468,7 @@ const startSecondInnings = async ({
   const isAuth = await checkScorerAuthorization(userId, userRole, matchInfo.id);
   if (!isAuth) throw { statusCode: 403, message: 'Unauthorized' };
 
-  return await db.transaction(async (conn) => {
+  const txResult = await db.transaction(async (conn) => {
     const [cmRows] = await conn.query('SELECT * FROM cricket_matches WHERE match_id = ?', [matchInfo.id]);
     const cm = cmRows[0];
     const [mRows] = await conn.query('SELECT team_a_id, team_b_id, sport_state FROM tournament_matches WHERE id = ?', [matchInfo.id]);
@@ -1348,6 +1530,10 @@ const startSecondInnings = async ({
       nonStriker: { id: nonStriker.id, name: nonStriker.full_name, runs: 0, balls: 0, fours: 0, sixes: 0, strikeRate: 0.0 },
       bowler: { id: bowler.id, name: bowler.full_name, overs: '0.0', maidens: 0, runs: 0, wickets: 0, economy: 0.0 },
       currentOverBalls: [],
+      currentOverPowerBalls: [],
+      powerBallBonusTotal: 0,
+      powerBallPenaltyTotal: 0,
+      lastPowerBallEvent: null,
       extras: { wide: 0, noBall: 0, bye: 0, legBye: 0, penalty: 0, total: 0 },
       partnership: { runs: 0, balls: 0 },
       crr: '0.00',
@@ -1399,7 +1585,7 @@ const completeMatch = async ({ matchPublicId, winnerTeamId, resultSummary, userI
   const isAuth = await checkScorerAuthorization(userId, userRole, matchInfo.id);
   if (!isAuth) throw { statusCode: 403, message: 'Unauthorized' };
 
-  return await db.transaction(async (conn) => {
+  const txResult = await db.transaction(async (conn) => {
     const [mRows] = await conn.query(
       `SELECT tm.tournament_id, tm.team_a_id, tm.team_b_id, tm.sport_state
        FROM tournament_matches tm

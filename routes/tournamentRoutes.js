@@ -271,6 +271,16 @@ router.put('/:id/court-color', authenticateUser, async (req, res, next) => {
   }
 });
 
+// 4d. PUT /api/tournaments/:id/hero-theme - Customize Hero Background (Creator or Superadmin only)
+router.put('/:id/hero-theme', authenticateUser, async (req, res, next) => {
+  try {
+    const data = await tournamentService.updateTournamentHeroTheme(req.params.id, req.body, req.user);
+    res.json({ success: true, message: 'Tournament hero background updated.', data });
+  } catch (error) {
+    next(error);
+  }
+});
+
 // 5. GET /api/tournaments/:id/teams - Registered Teams
 router.get('/:id/teams', async (req, res, next) => {
   try {
@@ -536,6 +546,18 @@ router.get('/:id/standings', async (req, res, next) => {
     res.set('Pragma', 'no-cache');
     res.set('Expires', '0');
     const data = await tournamentEngineService.getTournamentStandings(req.params.id);
+    res.json({ success: true, data });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// 13b. GET /api/tournaments/:id/cricket-insights - CricHeroes-style Cricket Stats & Leaderboard
+router.get('/:id/cricket-insights', async (req, res, next) => {
+  try {
+    res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    const cricketInsightsService = require('../services/cricketInsightsService');
+    const data = await cricketInsightsService.getCricketTournamentInsights(req.params.id);
     res.json({ success: true, data });
   } catch (error) {
     next(error);

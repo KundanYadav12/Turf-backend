@@ -642,6 +642,18 @@ function oversToDecimal(overs) {
   return wholeOvers + (balls / 6);
 }
 
+/**
+ * Converts decimal overs back into cricket overs notation (e.g. 15.333 -> '15.2', 18.0 -> '18').
+ */
+function decimalToOvers(dec) {
+  const num = Number(dec) || 0;
+  if (num <= 0) return '0';
+  const totalBalls = Math.round(num * 6);
+  const wholeOvers = Math.floor(totalBalls / 6);
+  const remBalls = totalBalls % 6;
+  return remBalls > 0 ? `${wholeOvers}.${remBalls}` : `${wholeOvers}`;
+}
+
 // In-memory sequential queue per tournament to prevent race conditions during concurrent recalculations
 const recalculationQueues = new Map();
 
@@ -741,6 +753,8 @@ async function _executeRecalculateStandings(tournamentId, options = {}) {
       won: 0,
       lost: 0,
       drawn: 0,
+      tied: 0,
+      noResult: 0,
       points: 0,
       gf: 0,
       ga: 0,
@@ -792,6 +806,8 @@ async function _executeRecalculateStandings(tournamentId, options = {}) {
       won: 0,
       lost: 0,
       drawn: 0,
+      tied: 0,
+      noResult: 0,
       points: 0,
       gf: 0,
       ga: 0,
@@ -1025,6 +1041,20 @@ async function _executeRecalculateStandings(tournamentId, options = {}) {
       tB.points += winPts;
       tA.lost++;
       tA.points += lossPts;
+    } else if (sportSlug === 'cricket') {
+      const resText = String(m.result_summary || '').toUpperCase();
+      if (resText.includes('NO RESULT') || resText.includes('ABANDONED')) {
+        tA.noResult++;
+        tB.noResult++;
+      } else if (resText.includes('DRAW')) {
+        tA.drawn++;
+        tB.drawn++;
+      } else {
+        tA.tied++;
+        tB.tied++;
+      }
+      tA.points += drawPts;
+      tB.points += drawPts;
     } else {
       // Draw / Tie
       tA.drawn++;
@@ -1105,7 +1135,7 @@ async function _executeRecalculateStandings(tournamentId, options = {}) {
           group_name = VALUES(group_name),
           is_frozen = VALUES(is_frozen)`,
         [
-          tournament.id, s.teamId, s.played, s.won, s.lost, s.drawn, s.drawn,
+          tournament.id, s.teamId, s.played, s.won, s.lost, sportSlug === 'cricket' ? (s.tied || 0) : s.drawn, s.drawn,
           s.points, s.pf, s.pa, s.pdiff,
           s.gf, s.ga, s.gd, s.setsWon, s.setsLost, s.nrr, s.groupName, shouldFreeze ? 1 : 0
         ]
@@ -1136,7 +1166,7 @@ async function _executeRecalculateStandings(tournamentId, options = {}) {
             net_run_rate = VALUES(net_run_rate),
             group_name = VALUES(group_name)`,
           [
-            tournament.id, s.teamId, s.played, s.won, s.lost, s.drawn, s.drawn,
+            tournament.id, s.teamId, s.played, s.won, s.lost, sportSlug === 'cricket' ? (s.tied || 0) : s.drawn, s.drawn,
             s.points, s.pf, s.pa, s.pdiff,
             s.gf, s.ga, s.gd, s.setsWon, s.setsLost, s.nrr, s.groupName
           ]
@@ -1276,17 +1306,76 @@ async function getTournamentStandings(tournamentId) {
     [tournament.id]
   );
 
-  // Fetch completed matches for head-to-head tiebreakers (with team names for alias tolerance)
+  // Fetch completed matches for head-to-head tiebreakers & Cricket Last 5 form
   const completedMatches = await db.query(
-    `SELECT tm.team_a_id, tm.team_b_id, tm.winner_team_id,
+    `SELECT tm.id, tm.match_number, tm.match_date, tm.team_a_id, tm.team_b_id, tm.winner_team_id, tm.result_summary,
+            tm.team_a_score, tm.team_b_score,
             tA.name as team_a_name, tB.name as team_b_name, tW.name as winner_name
      FROM tournament_matches tm
      LEFT JOIN teams tA ON tm.team_a_id = tA.id
      LEFT JOIN teams tB ON tm.team_b_id = tB.id
      LEFT JOIN teams tW ON tm.winner_team_id = tW.id
-     WHERE tm.tournament_id = ? AND UPPER(TRIM(tm.status)) = 'COMPLETED'`,
+     WHERE tm.tournament_id = ? AND UPPER(TRIM(tm.status)) = 'COMPLETED'
+     ORDER BY tm.match_date ASC, tm.match_number ASC, tm.id ASC`,
     [tournament.id]
   );
+
+  // Cricket-only: compute For (Runs/Overs), Against (Runs/Overs) and Last 5 form per team
+  const cricketTeamExtra = {};
+  if (sportSlug === 'cricket') {
+    const completedMatchIds = completedMatches.map((m) => m.id);
+    if (completedMatchIds.length > 0) {
+      const placeholders = completedMatchIds.map(() => '?').join(',');
+      const innRows = await db.query(
+        `SELECT ci.match_id, ci.batting_team_id, ci.bowling_team_id, ci.total_runs, ci.total_wickets, ci.total_overs_bowled,
+                COALESCE(cm.total_overs, 20) as match_quota_overs
+         FROM cricket_innings ci
+         LEFT JOIN cricket_matches cm ON ci.match_id = cm.match_id
+         WHERE ci.match_id IN (${placeholders})`,
+        completedMatchIds
+      );
+      for (const inn of innRows || []) {
+        const batId = Number(inn.batting_team_id);
+        const bowlId = Number(inn.bowling_team_id);
+        const runs = Number(inn.total_runs) || 0;
+        const isAllOut = Number(inn.total_wickets) >= 10;
+        const decOv = isAllOut ? Number(inn.match_quota_overs || 20) : oversToDecimal(inn.total_overs_bowled);
+        if (batId) {
+          if (!cricketTeamExtra[batId]) cricketTeamExtra[batId] = { runsFor: 0, oversFor: 0, runsAgainst: 0, oversAgainst: 0, form: [] };
+          cricketTeamExtra[batId].runsFor += runs;
+          cricketTeamExtra[batId].oversFor += decOv;
+        }
+        if (bowlId) {
+          if (!cricketTeamExtra[bowlId]) cricketTeamExtra[bowlId] = { runsFor: 0, oversFor: 0, runsAgainst: 0, oversAgainst: 0, form: [] };
+          cricketTeamExtra[bowlId].runsAgainst += runs;
+          cricketTeamExtra[bowlId].oversAgainst += decOv;
+        }
+      }
+    }
+
+    for (const m of completedMatches) {
+      const aId = Number(m.team_a_id);
+      const bId = Number(m.team_b_id);
+      const wId = m.winner_team_id ? Number(m.winner_team_id) : null;
+      const resText = String(m.result_summary || '').toUpperCase();
+      const isNr = resText.includes('NO RESULT') || resText.includes('ABANDONED');
+      if (aId && !cricketTeamExtra[aId]) cricketTeamExtra[aId] = { runsFor: 0, oversFor: 0, runsAgainst: 0, oversAgainst: 0, form: [] };
+      if (bId && !cricketTeamExtra[bId]) cricketTeamExtra[bId] = { runsFor: 0, oversFor: 0, runsAgainst: 0, oversAgainst: 0, form: [] };
+      if (wId && aId && bId) {
+        if (wId === aId) {
+          cricketTeamExtra[aId].form.push('W');
+          cricketTeamExtra[bId].form.push('L');
+        } else if (wId === bId) {
+          cricketTeamExtra[bId].form.push('W');
+          cricketTeamExtra[aId].form.push('L');
+        }
+      } else if (aId && bId) {
+        const tag = isNr ? 'NR' : 'T';
+        cricketTeamExtra[aId].form.push(tag);
+        cricketTeamExtra[bId].form.push(tag);
+      }
+    }
+  }
 
   // Initialize all configured groups (e.g. Group 1, Group 2) so every group renders a separate table
   const numGroups = Math.max(1, parseInt(tournament.groups_count || tournament.groupsCount || 1, 10));
@@ -1301,6 +1390,11 @@ async function getTournamentStandings(tournamentId) {
 
     const pDiff = r.point_difference != null ? r.point_difference : ((r.points_scored || 0) - (r.points_conceded || 0));
     const gDiff = r.goal_difference != null ? r.goal_difference : pDiff;
+    const cExtra = sportSlug === 'cricket' ? (cricketTeamExtra[Number(r.team_id)] || null) : null;
+    const runsFor = cExtra ? cExtra.runsFor : (r.points_scored || 0);
+    const runsAgainst = cExtra ? cExtra.runsAgainst : (r.points_conceded || 0);
+    const oversForStr = cExtra ? decimalToOvers(cExtra.oversFor) : '0';
+    const oversAgainstStr = cExtra ? decimalToOvers(cExtra.oversAgainst) : '0';
 
     groups[gName].push({
       teamId: r.team_public_id,
@@ -1313,7 +1407,9 @@ async function getTournamentStandings(tournamentId) {
       played: r.matches_played || 0,
       won: r.won || 0,
       lost: r.lost || 0,
-      drawn: r.draws || 0,
+      drawn: sportSlug === 'cricket' ? (r.drawn || 0) : (r.draws || 0),
+      tied: r.tied || 0,
+      noResult: r.no_result || 0,
       points: r.points || 0,
       goalsFor: r.goals_for || r.points_scored || 0,
       goalsAgainst: r.goals_against || r.points_conceded || 0,
@@ -1325,6 +1421,15 @@ async function getTournamentStandings(tournamentId) {
       pointDifference: pDiff,
       diff: pDiff,
       netRunRate: parseFloat(r.net_run_rate) || 0.000,
+      ...(sportSlug === 'cricket' ? {
+        runsFor,
+        oversFor: oversForStr,
+        forDisplay: `${runsFor}/${oversForStr}`,
+        runsAgainst,
+        oversAgainst: oversAgainstStr,
+        againstDisplay: `${runsAgainst}/${oversAgainstStr}`,
+        last5: cExtra ? cExtra.form.slice(-5) : []
+      } : {}),
       setsWon: r.sets_won || 0,
       setsLost: r.sets_lost || 0,
       isFrozen

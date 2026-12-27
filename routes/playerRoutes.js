@@ -74,6 +74,20 @@ router.put('/:id/history-privacy', authenticateUser, async (req, res, next) => {
   }
 });
 
+// 3e. GET /api/players/:id/cricket-profile - CricHeroes-style 8-tab Cricket Player Profile
+router.get('/:id/cricket-profile', optionalAuthenticateUser, async (req, res, next) => {
+  try {
+    const cricketInsightsService = require('../services/cricketInsightsService');
+    const data = await cricketInsightsService.getCricketPlayerProfile(req.params.id);
+    if (!data) {
+      return res.status(404).json({ success: false, message: 'Player not found.' });
+    }
+    res.json({ success: true, data });
+  } catch (error) {
+    next(error);
+  }
+});
+
 // 4. GET /api/players/:id - Detailed Player Career Profile with Actual Stats & Privacy Masking
 router.get('/:id', optionalAuthenticateUser, async (req, res, next) => {
   try {

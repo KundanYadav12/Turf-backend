@@ -192,12 +192,14 @@ const getTournamentByPublicId = async (publicId) => {
     `SELECT 
       (SELECT COUNT(*) FROM tournament_teams tt WHERE tt.tournament_id = ? AND tt.registration_status = 'APPROVED') as registered_teams_count,
       (SELECT uuid FROM tournament_auctions ta WHERE ta.tournament_id = ? LIMIT 1) as auction_id,
-      (SELECT status FROM tournament_auctions ta WHERE ta.tournament_id = ? LIMIT 1) as auction_status`,
-    [t.id, t.id, t.id]
+      (SELECT status FROM tournament_auctions ta WHERE ta.tournament_id = ? LIMIT 1) as auction_status,
+      (SELECT COUNT(*) FROM cricket_balls cb JOIN tournament_matches tm ON cb.match_id = tm.id WHERE tm.tournament_id = ?) as cricket_balls_count`,
+    [t.id, t.id, t.id, t.id]
   );
   const registeredTeamsCount = counts?.registered_teams_count || 0;
   const auctionId = counts?.auction_id || null;
   const auctionStatus = counts?.auction_status || null;
+  const hasScoringStarted = Number(counts?.cricket_balls_count || 0) > 0;
 
   let parsedSportConfig = {};
   try {
@@ -256,6 +258,9 @@ const getTournamentByPublicId = async (publicId) => {
     rosterSize: t.roster_size || 12,
     groupsCount: t.groups_count || 2,
     sportConfig: parsedSportConfig,
+    cricketRules: parsedSportConfig?.cricketRules || null,
+    hasScoringStarted,
+    heroTheme: parsedSportConfig?.heroTheme || null,
     stages: resolvedStages,
     sport: {
       name: t.sport_name,
@@ -716,6 +721,7 @@ const addPlayerToTournamentTeamRoster = async (tournamentPublicId, teamPublicId,
 
   const {
     name,
+    phone,
     jerseyNumber,
     role = 'Player',
     isCaptain = false,
@@ -725,11 +731,31 @@ const addPlayerToTournamentTeamRoster = async (tournamentPublicId, teamPublicId,
     preferredHandFoot
   } = playerData;
 
-  if (!name || !name.trim()) {
-    throw { statusCode: 400, message: 'Player name is required.' };
+  let targetUserId = playerData.userId ? parseInt(playerData.userId, 10) : null;
+  let cleanName = name ? name.trim() : '';
+
+  if (phone && String(phone).trim() && !targetUserId) {
+    const cleanDigits = String(phone).replace(/\D/g, '');
+    const last10 = cleanDigits.length >= 10 ? cleanDigits.slice(-10) : cleanDigits;
+    if (last10.length >= 6) {
+      const matched = await db.query(
+        `SELECT id, full_name, username FROM users
+         WHERE phone = ? OR RIGHT(REPLACE(REPLACE(REPLACE(phone, ' ', ''), '-', ''), '+', ''), 10) = ?
+         LIMIT 1`,
+        [String(phone).trim(), last10]
+      );
+      if (matched && matched.length > 0) {
+        targetUserId = matched[0].id;
+        if (!cleanName) cleanName = matched[0].full_name || matched[0].username || String(phone).trim();
+      }
+    }
+    if (!cleanName) cleanName = String(phone).trim();
   }
 
-  const cleanName = name.trim();
+  if (!cleanName) {
+    throw { statusCode: 400, message: 'Player name or mobile number is required.' };
+  }
+
   const parsedJersey = jerseyNumber != null && String(jerseyNumber).trim() !== '' ? parseInt(jerseyNumber, 10) : null;
   const isCap = Boolean(isCaptain);
   const isViceCap = Boolean(!isCap && isViceCaptain);
@@ -748,8 +774,6 @@ const addPlayerToTournamentTeamRoster = async (tournamentPublicId, teamPublicId,
   }
 
   const leadershipRole = isCap ? 'CAPTAIN' : isViceCap ? 'VICE_CAPTAIN' : 'PLAYER';
-
-  const targetUserId = playerData.userId ? parseInt(playerData.userId, 10) : null;
 
   const insertResult = await db.query(
     `INSERT INTO team_members (
@@ -1233,6 +1257,7 @@ const createTournament = async ({
   rosterSize = 12,
   groupsCount = 2,
   sportConfig = null,
+  cricketRules = null,
   stages = null,
   user
 }) => {
@@ -1376,6 +1401,26 @@ const createTournament = async ({
       ? Boolean(sportConfig.goldenPointEnabled)
       : true;
   }
+  if (resolvedSportId === 1 || sportSlug === 'cricket') {
+    let incomingCricketRules = cricketRules || resolvedSportConfig?.cricketRules || null;
+    if (typeof incomingCricketRules === 'string') {
+      try { incomingCricketRules = JSON.parse(incomingCricketRules); } catch { incomingCricketRules = null; }
+    }
+    if (incomingCricketRules && incomingCricketRules.powerBall) {
+      const { normalizePowerBallConfig, validatePowerBallConfig } = require('../utils/powerBall');
+      const pbCheck = validatePowerBallConfig(incomingCricketRules.powerBall);
+      if (!pbCheck.valid) {
+        const firstErr = Object.values(pbCheck.errors)[0] || 'Invalid Power ball configuration.';
+        throw { statusCode: 400, message: firstErr };
+      }
+      resolvedSportConfig.cricketRules = {
+        ...incomingCricketRules,
+        powerBall: normalizePowerBallConfig(incomingCricketRules.powerBall)
+      };
+    }
+  } else if (resolvedSportConfig.cricketRules) {
+    delete resolvedSportConfig.cricketRules;
+  }
   const { getDefaultStagesForFormat, validateStages } = require('../utils/tournamentStages');
   let parsedStagesInput = stages;
   if (typeof stages === 'string') {
@@ -1486,6 +1531,7 @@ const updateTournament = async (idOrUuid, updates = {}, user) => {
     rosterSize,
     groupsCount,
     sportConfig,
+    cricketRules,
     stages
   } = updates;
 
@@ -1738,6 +1784,56 @@ const updateTournament = async (idOrUuid, updates = {}, user) => {
       currentConfig.stages = parsedUpdateStages;
       setClauses.push('sport_config = ?');
       params.push(JSON.stringify(currentConfig));
+    }
+  }
+
+  // 15b. Cricket Power Ball rules (editable before first ball is scored)
+  const incomingCricketRulesUpdate = cricketRules || sportConfig?.cricketRules;
+  if (incomingCricketRulesUpdate !== undefined) {
+    let parsedIncomingCricket = incomingCricketRulesUpdate;
+    if (typeof parsedIncomingCricket === 'string') {
+      try { parsedIncomingCricket = JSON.parse(parsedIncomingCricket); } catch { parsedIncomingCricket = null; }
+    }
+    const [sportRow] = await db.query('SELECT slug FROM sports WHERE id = ?', [tournament.sport_id]);
+    const isCricketTournament = Number(tournament.sport_id) === 1 || String(sportRow?.slug || '').toLowerCase() === 'cricket';
+    if (isCricketTournament && parsedIncomingCricket && parsedIncomingCricket.powerBall) {
+      const { normalizePowerBallConfig, validatePowerBallConfig } = require('../utils/powerBall');
+      let currentConfig = {};
+      try {
+        currentConfig = typeof tournament.sport_config === 'string'
+          ? JSON.parse(tournament.sport_config)
+          : (tournament.sport_config || {});
+      } catch (_) {}
+
+      const existingPb = currentConfig?.cricketRules?.powerBall
+        ? normalizePowerBallConfig(currentConfig.cricketRules.powerBall)
+        : normalizePowerBallConfig(null);
+      const nextPb = normalizePowerBallConfig(parsedIncomingCricket.powerBall);
+
+      const isDifferent = JSON.stringify(existingPb) !== JSON.stringify(nextPb);
+      if (isDifferent) {
+        const [ballCheck] = await db.query(
+          `SELECT COUNT(*) as ballCount FROM cricket_balls cb
+           JOIN tournament_matches tm ON cb.match_id = tm.id
+           WHERE tm.tournament_id = ?`,
+          [tournament.id]
+        );
+        if (Number(ballCheck?.ballCount || 0) > 0) {
+          throw { statusCode: 400, message: 'Power ball rules are locked after scoring starts.' };
+        }
+        const pbCheck = validatePowerBallConfig(parsedIncomingCricket.powerBall);
+        if (!pbCheck.valid) {
+          const firstErr = Object.values(pbCheck.errors)[0] || 'Invalid Power ball configuration.';
+          throw { statusCode: 400, message: firstErr };
+        }
+        currentConfig.cricketRules = {
+          ...(currentConfig.cricketRules || {}),
+          ...parsedIncomingCricket,
+          powerBall: nextPb
+        };
+        setClauses.push('sport_config = ?');
+        params.push(JSON.stringify(currentConfig));
+      }
     }
   }
 
@@ -2552,10 +2648,52 @@ async function updateTournamentHighlightVisibility(tournamentPublicId, payload =
   return summary;
 }
 
+async function updateTournamentHeroTheme(publicId, payload = {}, user) {
+  const t = await resolveTournamentStrict(publicId);
+  if (!t) {
+    const err = new Error('Tournament not found.');
+    err.statusCode = 404;
+    throw err;
+  }
+
+  const role = String(user?.role || '').toUpperCase();
+  const isSuperAdmin = role === 'SUPER_ADMIN';
+  const isCreator = Number(t.created_by) === Number(user?.id);
+  if (!isSuperAdmin && !isCreator) {
+    const err = new Error('Only the tournament creator or Super Admin can customize the hero background.');
+    err.statusCode = 403;
+    throw err;
+  }
+
+  let currentConfig = {};
+  try {
+    currentConfig = typeof t.sport_config === 'string' ? JSON.parse(t.sport_config) : (t.sport_config || {});
+  } catch (_) {}
+
+  if (payload.reset) {
+    delete currentConfig.heroTheme;
+  } else {
+    currentConfig.heroTheme = {
+      mode: payload.mode === 'image' ? 'image' : 'solid',
+      solidColor: typeof payload.solidColor === 'string' ? payload.solidColor : '#ffffff',
+      desktopImageUrl: typeof payload.desktopImageUrl === 'string' ? payload.desktopImageUrl : '',
+      mobileImageUrl: typeof payload.mobileImageUrl === 'string' ? payload.mobileImageUrl : ''
+    };
+  }
+
+  await db.query(`UPDATE tournaments SET sport_config = ?, updated_at = NOW() WHERE id = ?`, [
+    JSON.stringify(currentConfig),
+    t.id
+  ]);
+
+  return currentConfig.heroTheme || null;
+}
+
 module.exports = {
   resolveTournamentStrict,
   getTournamentsPaginated,
   getTournamentByPublicId,
+  updateTournamentHeroTheme,
   getTournamentLiveMatches,
   getTournamentFixtures,
   getTournamentTeams,
