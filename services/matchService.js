@@ -25,6 +25,10 @@ const getMatchByPublicId = async (matchPublicId, expectedTournamentId = null) =>
       tm.status,
       tm.winner_team_id,
       tm.result_summary,
+      tm.team_a_id,
+      tm.team_b_id,
+      tm.team_a_score,
+      tm.team_b_score,
       COALESCE(tm.live_score_summary, 'Yet to Start') as live_score_summary,
       tm.live_subtext,
       tm.sport_state,
@@ -61,6 +65,18 @@ const getMatchByPublicId = async (matchPublicId, expectedTournamentId = null) =>
     parsedSportState = null;
   }
 
+  let teamAScore = Number(m.team_a_score ?? 0);
+  let teamBScore = Number(m.team_b_score ?? 0);
+  if (m.sport_slug === 'cricket' && parsedSportState && parsedSportState.totalRuns !== undefined) {
+    const batTeamId = Number(parsedSportState.battingTeamId);
+    const totalRunsVal = Number(parsedSportState.totalRuns || 0);
+    if (batTeamId && batTeamId === Number(m.team_a_id)) {
+      teamAScore = totalRunsVal;
+    } else if (batTeamId && batTeamId === Number(m.team_b_id)) {
+      teamBScore = totalRunsVal;
+    }
+  }
+
   return {
     id: m.public_id,
     matchNumber: m.match_number,
@@ -85,18 +101,28 @@ const getMatchByPublicId = async (matchPublicId, expectedTournamentId = null) =>
     },
     teamA: {
       id: m.team_a_public_id,
+      numericId: m.team_a_id,
       name: m.team_a_name,
       logo: m.team_a_logo
     },
     teamB: {
       id: m.team_b_public_id,
+      numericId: m.team_b_id,
       name: m.team_b_name,
       logo: m.team_b_logo
     },
+    scores: {
+      teamA: teamAScore,
+      teamB: teamBScore
+    },
+    teamA_score: teamAScore,
+    teamB_score: teamBScore,
     score: {
       summary: m.live_score_summary,
       subtext: m.live_subtext,
-      details: parsedSportState
+      details: parsedSportState,
+      teamA: teamAScore,
+      teamB: teamBScore
     },
     resultSummary: m.result_summary
   };
