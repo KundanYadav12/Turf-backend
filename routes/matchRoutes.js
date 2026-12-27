@@ -329,15 +329,8 @@ router.post('/:id/deliveries', authenticateUser, requireScorerForMatch, async (r
       commentary = null
     } = req.body;
 
-    // Check rapid duplicate submission
-    const actionSig = `ball_${runs}_${extraType}_${isWicket}`;
-    if (checkScoringDebounce(req.params.id, req.user?.id, actionSig)) {
-      const state = await cricketScorerService.getScorerState(req.params.id);
-      return res.json({ success: true, duplicated: true, state });
-    }
-
     const result = await withMatchLock(req.params.id, async () => {
-      return await cricketScorerService.recordDelivery({
+      const rec = await cricketScorerService.recordDelivery({
         matchPublicId: req.params.id,
         runs,
         extraType,
@@ -351,6 +344,8 @@ router.post('/:id/deliveries', authenticateUser, requireScorerForMatch, async (r
         userId: req.user.id,
         userRole: req.user.role
       });
+      const state = await cricketScorerService.getScorerState(req.params.id);
+      return { ...rec, state };
     });
 
     res.json(result);
@@ -369,7 +364,8 @@ router.post('/:id/bowler', authenticateUser, requireScorerForMatch, async (req, 
       userId: req.user.id,
       userRole: req.user.role
     });
-    res.json(result);
+    const state = await cricketScorerService.getScorerState(req.params.id);
+    res.json({ ...result, state });
   } catch (error) {
     next(error);
   }
@@ -399,7 +395,9 @@ router.get('/:id/undo-history', async (req, res, next) => {
 router.post('/:id/undo', authenticateUser, async (req, res, next) => {
   try {
     const result = await withMatchLock(req.params.id, async () => {
-      return await universalUndoService.performUndo(req.params.id, req.user);
+      const undone = await universalUndoService.performUndo(req.params.id, req.user);
+      const state = await cricketScorerService.getScorerState(req.params.id).catch(() => null);
+      return { ...undone, state };
     });
     res.json(result);
   } catch (error) {
@@ -411,7 +409,9 @@ router.post('/:id/undo', authenticateUser, async (req, res, next) => {
 router.post('/:id/cricket/undo', authenticateUser, async (req, res, next) => {
   try {
     const result = await withMatchLock(req.params.id, async () => {
-      return await universalUndoService.performUndo(req.params.id, req.user);
+      const undone = await universalUndoService.performUndo(req.params.id, req.user);
+      const state = await cricketScorerService.getScorerState(req.params.id).catch(() => null);
+      return { ...undone, state };
     });
     res.json(result);
   } catch (error) {

@@ -375,7 +375,7 @@ const setupToss = async ({
     return {
       success: true,
       message: 'Match is already live.',
-      data: await getCricketScorerState(matchInfo.uuid)
+      data: await getScorerState(matchInfo.uuid)
     };
   }
 
@@ -599,7 +599,7 @@ const recordDelivery = async ({
   const txResult = await db.transaction(async (conn) => {
     // 1. Lock match record
     const [matches] = await conn.query(
-      `SELECT tm.id, tm.uuid as public_id, tm.status, tm.tournament_id, tm.team_a_id, tm.team_b_id, tm.sport_state, tm.winner_team_id,
+      `SELECT tm.id, tm.uuid as public_id, tm.status, tm.tournament_id, tm.team_a_id, tm.team_b_id, tm.team_a_score, tm.team_b_score, tm.sport_state, tm.winner_team_id,
               c.total_overs, c.target_runs, c.current_innings_id, t.uuid as tournament_public_id,
               t.name as tournament_name, t.sport_config as tournament_sport_config
        FROM tournament_matches tm
@@ -1172,6 +1172,9 @@ const recordDelivery = async ({
 
     // 16. Update Tournament Matches (including team_a_score / team_b_score for standings & overview)
     const isTeamABatting = Number(state.battingTeamId) === Number(m.team_a_id);
+    const updatedTeamAScore = isTeamABatting ? Number(state.totalRuns || 0) : Number(m.team_a_score || 0);
+    const updatedTeamBScore = !isTeamABatting ? Number(state.totalRuns || 0) : Number(m.team_b_score || 0);
+
     await conn.query(
       `UPDATE tournament_matches 
        SET live_score_summary = ?,
@@ -1201,23 +1204,37 @@ const recordDelivery = async ({
     // 17. Broadcast live events
     broadcastTournamentMatchUpdate(m.tournament_public_id, {
       public_id: matchInfo.uuid,
+      sportSlug: 'cricket',
       status: matchStatus,
       live_score_summary: scoreSummary,
       live_subtext: subtext,
       court_name: 'Live Pitch',
+      teamAScore: updatedTeamAScore,
+      teamBScore: updatedTeamBScore,
+      scoreA: updatedTeamAScore,
+      scoreB: updatedTeamBScore,
       celebration: celebrationType,
       type: celebrationType || 'DELIVERY',
+      commentary: autoCommentary,
+      details: state,
       state: state
     });
 
     broadcastMatchBallEvent(matchInfo.uuid, {
       seq: ballIns.insertId,
+      sportSlug: 'cricket',
+      status: matchStatus,
       type: celebrationType || 'DELIVERY',
       celebration: celebrationType,
       scoreSummary,
       subtext,
+      teamAScore: updatedTeamAScore,
+      teamBScore: updatedTeamBScore,
+      scoreA: updatedTeamAScore,
+      scoreB: updatedTeamBScore,
       commentary: autoCommentary,
       overCompleted,
+      details: state,
       state,
       tournamentId: m.tournament_public_id
     });
@@ -1426,9 +1443,17 @@ const undoLastDelivery = async ({ matchPublicId, userId, userRole }) => {
       );
     }
 
-    const [statusRows] = await conn.query('SELECT status, tournament_id, team_a_id, team_b_id FROM tournament_matches WHERE id = ?', [matchInfo.id]);
+    const [statusRows] = await conn.query(
+      `SELECT tm.status, tm.tournament_id, tm.team_a_id, tm.team_b_id, tm.team_a_score, tm.team_b_score, t.uuid as tournament_public_id
+       FROM tournament_matches tm
+       JOIN tournaments t ON tm.tournament_id = t.id
+       WHERE tm.id = ?`,
+      [matchInfo.id]
+    );
     const wasCompleted = statusRows && statusRows[0] && statusRows[0].status === 'COMPLETED';
     const isTeamABatting = statusRows?.[0] && Number(restoredState.battingTeamId) === Number(statusRows[0].team_a_id);
+    const undoTeamAScore = isTeamABatting ? Number(restoredState.totalRuns || 0) : Number(statusRows?.[0]?.team_a_score || 0);
+    const undoTeamBScore = !isTeamABatting ? Number(restoredState.totalRuns || 0) : Number(statusRows?.[0]?.team_b_score || 0);
 
     const newSummary = `${restoredState.totalRuns}/${restoredState.wickets} (${restoredState.overs} ov)`;
     await conn.query(
@@ -1459,15 +1484,31 @@ const undoLastDelivery = async ({ matchPublicId, userId, userRole }) => {
       [matchInfo.id, latestBall.id, JSON.stringify(latestBall), JSON.stringify(restoredState), userId]
     );
 
-    // Broadcast undone event
+    // Broadcast undone event to all viewer/signage/TV/overlay rooms
     const io = getIO();
     if (io) {
       io.to(`match:${matchInfo.uuid}`).emit('match:undone', {
         revertedBallId: latestBall.id,
         scoreSummary: newSummary,
+        teamAScore: undoTeamAScore,
+        teamBScore: undoTeamBScore,
         state: restoredState
       });
     }
+    broadcastMatchBallEvent(matchInfo.uuid, {
+      type: 'UNDO',
+      sportSlug: 'cricket',
+      status: 'LIVE',
+      revertedBallId: latestBall.id,
+      scoreSummary: newSummary,
+      teamAScore: undoTeamAScore,
+      teamBScore: undoTeamBScore,
+      scoreA: undoTeamAScore,
+      scoreB: undoTeamBScore,
+      details: restoredState,
+      state: restoredState,
+      tournamentId: statusRows?.[0]?.tournament_public_id || null
+    });
 
     return {
       success: true,
