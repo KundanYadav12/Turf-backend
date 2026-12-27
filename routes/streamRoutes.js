@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const streamService = require('../services/streamService');
 const youtubeStreamService = require('../services/youtubeStreamService');
+const cctvRelayService = require('../services/cctvRelayService');
 const { authenticateUser, optionalAuthenticateUser } = require('../middleware/authMiddleware');
 
 // 1. GET /api/matches/:matchId/stream - Get stream details (Public info for viewers, Private for managers)
@@ -160,5 +161,31 @@ router.get(['/health', '/:matchId/stream/health'], optionalAuthenticateUser, asy
     next(error);
   }
 });
+
+// 11. CCTV / GoPro / IP Camera Connect & YouTube Relay
+router.post('/:matchId/stream/cctv', authenticateUser, async (req, res, next) => {
+  try {
+    const data = await cctvRelayService.connectCctvOrExternalCamera(req.params.matchId, req.user, req.body || {});
+    res.json({ success: true, message: data.message, data });
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.post('/:matchId/stream/cctv/stop', authenticateUser, async (req, res, next) => {
+  try {
+    const result = await cctvRelayService.stopCctvRelay(req.params.matchId, req.user);
+    res.json({ success: true, message: 'CCTV / External camera stream stopped.', data: result.data });
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.get('/:matchId/stream/cctv/status', optionalAuthenticateUser, (req, res) => {
+  const status = cctvRelayService.getCctvRelayStatus(req.params.matchId);
+  res.json({ success: true, data: status });
+});
+
+module.exports = router;
 
 module.exports = router;

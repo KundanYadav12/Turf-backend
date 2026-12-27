@@ -30,6 +30,7 @@ const accountDeletionRoutes = require('./routes/accountDeletionRoutes');
 const appUpdateRoutes = require('./routes/appUpdateRoutes');
 const imageRoutes = require('./routes/imageRoutes');
 const chatRoutes = require('./routes/chatRoutes');
+const passRoutes = require('./routes/passRoutes');
 const chatService = require('./services/chatService');
 const errorHandler = require('./middleware/errorHandler');
 const { apiRateLimiter } = require('./middleware/rateLimitMiddleware');
@@ -162,6 +163,7 @@ const streamRoutes = require('./routes/streamRoutes');
 app.use('/api/matches', streamRoutes);
 app.use('/api/streams', streamRoutes);
 app.use('/api/chat', chatRoutes);
+app.use('/api', passRoutes);
 
 // Public Dynamic Software Branding
 const brandingController = require('./controllers/brandingController');

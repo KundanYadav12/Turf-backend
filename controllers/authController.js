@@ -131,12 +131,12 @@ const login = async (req, res, next) => {
       return res.status(400).json({ success: false, message: 'Please provide both email and password.' });
     }
 
-    // Fetch user and primary role
+    // Fetch user and primary role (LEFT JOIN so users without an explicit user_roles row default to PLAYER)
     const users = await db.query(
-      `SELECT u.*, r.name as role 
+      `SELECT u.*, COALESCE(r.name, 'PLAYER') as role 
        FROM users u
-       JOIN user_roles ur ON u.id = ur.user_id
-       JOIN roles r ON ur.role_id = r.id
+       LEFT JOIN user_roles ur ON u.id = ur.user_id
+       LEFT JOIN roles r ON ur.role_id = r.id
        WHERE u.email = ?`,
       [email]
     );
