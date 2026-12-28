@@ -648,6 +648,15 @@ async function getCricketMatchSummary(matchPublicId) {
     }
   }
 
+  let inningsScorecards = [];
+  try {
+    const cricketScorerService = require('./cricketScorerService');
+    const scorerState = await cricketScorerService.getScorerState(matchPublicId);
+    inningsScorecards = scorerState?.inningsScorecards || [];
+  } catch (e) {
+    // Non-fatal fallback if scorer state is not initialized yet
+  }
+
   return {
     match: {
       uuid: m.uuid,
@@ -686,6 +695,7 @@ async function getCricketMatchSummary(matchPublicId) {
       batters,
       bowlers
     },
+    inningsScorecards,
     matchNotes
   };
 }

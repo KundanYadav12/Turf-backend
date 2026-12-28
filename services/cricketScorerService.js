@@ -343,6 +343,137 @@ const getScorerState = async (matchPublicId) => {
       player_name: p.name
     }));
 
+  // Build team-wise innings scorecards for all innings in this match
+  const allInningsRows = await db.query(
+    `SELECT ci.id, ci.innings_number, ci.batting_team_id, ci.bowling_team_id,
+            ci.total_runs, ci.total_wickets, ci.total_overs_bowled,
+            tBat.name AS batting_team_name, tBowl.name AS bowling_team_name
+     FROM cricket_innings ci
+     LEFT JOIN teams tBat ON ci.batting_team_id = tBat.id
+     LEFT JOIN teams tBowl ON ci.bowling_team_id = tBowl.id
+     WHERE ci.match_id = ?
+     ORDER BY ci.innings_number ASC`,
+    [matchId]
+  );
+
+  const inningsScorecards = [];
+  for (const inn of allInningsRows || []) {
+    if (inningsObj && Number(inn.id) === Number(inningsObj.id)) {
+      inningsScorecards.push({
+        inningsId: inn.id,
+        inningsNumber: inn.innings_number,
+        battingTeamId: inn.batting_team_id,
+        battingTeamName: inn.batting_team_name || inningsObj.batting_team_name,
+        bowlingTeamName: inn.bowling_team_name || '',
+        totalRuns: inningsObj.runs,
+        totalWickets: inningsObj.wickets,
+        overs: inningsObj.overs,
+        battingRoster,
+        bowlingRoster,
+        extras: state.extras || { wide: 0, noBall: 0, bye: 0, legBye: 0, total: 0 },
+        powerBallBonusTotal: state.powerBallBonusTotal || 0,
+        powerBallPenaltyTotal: state.powerBallPenaltyTotal || 0,
+        isCurrent: true
+      });
+    } else {
+      let innBalls = [];
+      try {
+        innBalls = await db.query(
+          `SELECT cb.id, cb.over_id, cb.striker_id, cb.bowler_id, cb.runs_scored,
+                  cb.is_wide, cb.is_no_ball, cb.is_bye, cb.is_leg_bye, cb.is_wicket,
+                  cb.wicket_type, cb.dismissed_player_id, cb.extra_runs,
+                  COALESCE(cb.bonus_runs, 0) AS bonus_runs, COALESCE(cb.penalty_runs, 0) AS penalty_runs,
+                  uBat.full_name AS batter_name, uBowl.full_name AS bowler_name
+           FROM cricket_balls cb
+           LEFT JOIN users uBat ON cb.striker_id = uBat.id
+           LEFT JOIN users uBowl ON cb.bowler_id = uBowl.id
+           WHERE cb.innings_id = ?
+           ORDER BY cb.id ASC`,
+          [inn.id]
+        );
+      } catch {
+        innBalls = [];
+      }
+      const batM = new Map();
+      const bowlM = new Map();
+      const extrasObj = { wide: 0, noBall: 0, bye: 0, legBye: 0, total: 0 };
+      let pbBonus = 0;
+      let pbPenalty = 0;
+      let legalTotal = 0;
+      for (const b of innBalls) {
+        const r = Number(b.runs_scored) || 0;
+        const ex = Number(b.extra_runs) || 0;
+        const isW = Boolean(b.is_wide);
+        const isNb = Boolean(b.is_no_ball);
+        const isB = Boolean(b.is_bye);
+        const isLb = Boolean(b.is_leg_bye);
+        const isLeg = !isW && !isNb;
+        if (isLeg) legalTotal += 1;
+        pbBonus += Number(b.bonus_runs) || 0;
+        pbPenalty += Number(b.penalty_runs) || 0;
+        if (isW) extrasObj.wide += ex;
+        if (isNb && (isB || isLb)) {
+          extrasObj.noBall += 1;
+          if (isB) extrasObj.bye += Math.max(0, ex - 1);
+          if (isLb) extrasObj.legBye += Math.max(0, ex - 1);
+        } else {
+          if (isNb) extrasObj.noBall += ex;
+          if (isB) extrasObj.bye += ex;
+          if (isLb) extrasObj.legBye += ex;
+        }
+        extrasObj.total += ex;
+
+        if (b.striker_id) {
+          if (!batM.has(b.striker_id)) {
+            batM.set(b.striker_id, { id: b.striker_id, name: b.batter_name || 'Batter', player_name: b.batter_name || 'Batter', runs: 0, balls: 0, balls_faced: 0, fours: 0, sixes: 0, is_out: false });
+          }
+          const be = batM.get(b.striker_id);
+          be.runs += r;
+          if (isLeg) { be.balls += 1; be.balls_faced += 1; }
+          if (r === 4) be.fours += 1;
+          if (r === 6) be.sixes += 1;
+        }
+        if (b.is_wicket) {
+          const disId = b.dismissed_player_id || b.striker_id;
+          if (disId && batM.has(disId)) batM.get(disId).is_out = true;
+        }
+        if (b.bowler_id) {
+          if (!bowlM.has(b.bowler_id)) {
+            bowlM.set(b.bowler_id, { id: b.bowler_id, name: b.bowler_name || 'Bowler', player_name: b.bowler_name || 'Bowler', legalBalls: 0, runs_conceded: 0, wickets: 0, maidens: 0 });
+          }
+          const bo = bowlM.get(b.bowler_id);
+          if (!isB && !isLb) bo.runs_conceded += r + ex;
+          if (isLeg) bo.legalBalls += 1;
+          const wt = String(b.wicket_type || '').toUpperCase();
+          if (b.is_wicket && !['RUN_OUT', 'RUN OUT', 'RETIRED_HURT', 'RETIRED_OUT', 'OBSTRUCTING_FIELD'].includes(wt)) {
+            bo.wickets += 1;
+          }
+        }
+      }
+      const prevBowlers = Array.from(bowlM.values()).map((bo) => ({
+        ...bo,
+        overs: `${Math.floor(bo.legalBalls / 6)}.${bo.legalBalls % 6}`,
+        overs_bowled: `${Math.floor(bo.legalBalls / 6)}.${bo.legalBalls % 6}`
+      }));
+      inningsScorecards.push({
+        inningsId: inn.id,
+        inningsNumber: inn.innings_number,
+        battingTeamId: inn.batting_team_id,
+        battingTeamName: inn.batting_team_name || 'Team',
+        bowlingTeamName: inn.bowling_team_name || '',
+        totalRuns: Number(inn.total_runs) || 0,
+        totalWickets: Number(inn.total_wickets) || 0,
+        overs: `${Math.floor(legalTotal / 6)}.${legalTotal % 6}`,
+        battingRoster: Array.from(batM.values()),
+        bowlingRoster: prevBowlers,
+        extras: extrasObj,
+        powerBallBonusTotal: pbBonus,
+        powerBallPenaltyTotal: pbPenalty,
+        isCurrent: false
+      });
+    }
+  }
+
   return {
     match: matchObj,
     teamA: matchObj.teamA,
@@ -356,6 +487,7 @@ const getScorerState = async (matchPublicId) => {
     recentBalls: recentBallsRaw || [],
     battingRoster,
     bowlingRoster,
+    inningsScorecards,
     fallOfWickets,
     eligibleBatters,
     live: state
@@ -829,12 +961,16 @@ const recordDelivery = async ({
       throw { statusCode: 400, message: 'This over has completed (6 legal balls). Please switch bowler before recording next delivery.' };
     }
 
+    // Capture the batters who actually faced this delivery BEFORE any wicket/strike-rotation swaps
+    const facingStriker = { id: state.striker.id, name: state.striker.name };
+    const facingNonStriker = { id: state.nonStriker.id, name: state.nonStriker.name };
+
     // 2. Determine Legal Ball, Team Runs, Bowler Runs, Batter Runs (with Power Ball engine)
     const powerBallConfig = extractPowerBallConfig(m.tournament_sport_config);
     const isWide = extraType === 'WIDE';
-    const isNoBall = extraType === 'NO_BALL';
-    const isBye = extraType === 'BYE';
-    const isLegBye = extraType === 'LEG_BYE';
+    const isNoBall = extraType === 'NO_BALL' || extraType === 'NO_BALL_BYE' || extraType === 'NO_BALL_LEG_BYE';
+    const isBye = extraType === 'BYE' || extraType === 'NO_BALL_BYE';
+    const isLegBye = extraType === 'LEG_BYE' || extraType === 'NO_BALL_LEG_BYE';
 
     const pbOutcome = calculatePowerBallBallOutcome({
       config: powerBallConfig,
@@ -904,9 +1040,15 @@ const recordDelivery = async ({
 
     // 6. Update Extras Breakdown
     if (isWide) state.extras.wide += totalBallRuns;
-    if (isNoBall) state.extras.noBall += extraRunsAdded;
-    if (isBye) state.extras.bye += totalBallRuns;
-    if (isLegBye) state.extras.legBye += totalBallRuns;
+    if (isNoBall && (isBye || isLegBye)) {
+      state.extras.noBall += 1;
+      if (isBye) state.extras.bye += Math.max(0, extraRunsAdded - 1);
+      if (isLegBye) state.extras.legBye += Math.max(0, extraRunsAdded - 1);
+    } else {
+      if (isNoBall) state.extras.noBall += extraRunsAdded;
+      if (isBye) state.extras.bye += totalBallRuns;
+      if (isLegBye) state.extras.legBye += totalBallRuns;
+    }
     state.extras.total += extraRunsAdded;
 
     // 7. Update Partnership
@@ -946,6 +1088,10 @@ const recordDelivery = async ({
       celebrationType = 'WICKET';
     } else if (isWide) {
       ballSymbol = extraRuns > 0 ? `${1 + extraRuns}Wd` : 'Wd';
+    } else if (isNoBall && isBye) {
+      ballSymbol = extraRuns > 0 ? `${1 + extraRuns}NbB` : 'Nb';
+    } else if (isNoBall && isLegBye) {
+      ballSymbol = extraRuns > 0 ? `${1 + extraRuns}NbLB` : 'Nb';
     } else if (isNoBall) {
       ballSymbol = batterRuns > 0 ? `${1 + batterRuns}Nb` : 'Nb';
       if (batterRuns === 4) celebrationType = 'FOUR';
@@ -1036,8 +1182,8 @@ const recordDelivery = async ({
     }
 
     // 11. Strike Rotation Logic
-    // If odd runs completed (1, 3, 5), batters swap ends (includes runs off bat on No-Ball)
-    const runningRuns = isWide ? extraRuns : (runs + extraRuns);
+    // If odd runs completed (1, 3, 5), batters swap ends (includes bat runs on No-Ball, running extras on Wide/Bye/LB/NB+Bye/NB+LB)
+    const runningRuns = isWide ? extraRuns : isNoBall ? ((isBye || isLegBye) ? extraRuns : batterRuns) : (isBye || isLegBye) ? extraRunsAdded : runs;
     if (runningRuns % 2 === 1 && !isWicket) {
       const temp = state.striker;
       state.striker = state.nonStriker;
@@ -1101,10 +1247,14 @@ const recordDelivery = async ({
         }
       } else {
         const ballOverLabel = `${Math.max(0, (state.overNumber || 1) - 1)}.${state.legalBallsInOver || 0}`;
-        autoCommentary = `${ballOverLabel} ${state.bowler.name} to ${state.striker.name}: ${
+        autoCommentary = `${ballOverLabel} ${state.bowler.name} to ${facingStriker.name}: ${
           isWicket ? `OUT! (${wicketType})` :
-          isWide ? `Wide ball (+${totalBallRuns} runs)` :
-          isNoBall ? `No ball (+${totalBallRuns} runs)` :
+          isWide ? `Wide ball (+${totalBallRuns} run${totalBallRuns > 1 ? 's' : ''})` :
+          isNoBall && isBye ? `No ball + ${extraRuns} bye${extraRuns > 1 ? 's' : ''} (+${totalBallRuns} team run${totalBallRuns > 1 ? 's' : ''})` :
+          isNoBall && isLegBye ? `No ball + ${extraRuns} leg bye${extraRuns > 1 ? 's' : ''} (+${totalBallRuns} team run${totalBallRuns > 1 ? 's' : ''})` :
+          isNoBall ? `No ball${batterRuns > 0 ? ` + ${batterRuns} bat run${batterRuns > 1 ? 's' : ''}` : ''} (+${totalBallRuns} run${totalBallRuns > 1 ? 's' : ''})` :
+          isBye ? `${extraRunsAdded} bye${extraRunsAdded > 1 ? 's' : ''}.` :
+          isLegBye ? `${extraRunsAdded} leg bye${extraRunsAdded > 1 ? 's' : ''}.` :
           runs === 4 ? 'FOUR! Cracking shot through the boundary.' :
           runs === 6 ? 'SIX! Massive hit towering over the ropes.' :
           runs === 0 ? 'Dot ball. Defended cleanly.' :
@@ -1128,8 +1278,8 @@ const recordDelivery = async ({
           matchInfo.id,
           inningsId,
           state.legalBallsInOver,
-          state.striker.id,
-          state.nonStriker.id,
+          facingStriker.id,
+          facingNonStriker.id,
           state.bowler.id,
           batterRuns,
           isWide ? 1 : 0,
@@ -1159,8 +1309,8 @@ const recordDelivery = async ({
             matchInfo.id,
             inningsId,
             state.legalBallsInOver,
-            state.striker.id,
-            state.nonStriker.id,
+            facingStriker.id,
+            facingNonStriker.id,
             state.bowler.id,
             batterRuns,
             isWide ? 1 : 0,
