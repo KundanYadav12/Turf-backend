@@ -1408,15 +1408,20 @@ const createTournament = async ({
     }
     if (incomingCricketRules && incomingCricketRules.powerBall) {
       const { normalizePowerBallConfig, validatePowerBallConfig } = require('../utils/powerBall');
-      const pbCheck = validatePowerBallConfig(incomingCricketRules.powerBall);
+      const oversPerInnings = Math.max(1, Math.min(99, parseInt(incomingCricketRules.oversPerInnings, 10) || 20));
+      const pbCheck = validatePowerBallConfig(incomingCricketRules.powerBall, { oversPerInnings });
       if (!pbCheck.valid) {
         const firstErr = Object.values(pbCheck.errors)[0] || 'Invalid Power ball configuration.';
         throw { statusCode: 400, message: firstErr };
       }
       resolvedSportConfig.cricketRules = {
         ...incomingCricketRules,
-        powerBall: normalizePowerBallConfig(incomingCricketRules.powerBall)
+        oversPerInnings,
+        powerBall: normalizePowerBallConfig(incomingCricketRules.powerBall, { oversPerInnings })
       };
+    } else if (incomingCricketRules && incomingCricketRules.oversPerInnings) {
+      const oversPerInnings = Math.max(1, Math.min(99, parseInt(incomingCricketRules.oversPerInnings, 10) || 20));
+      resolvedSportConfig.cricketRules = { ...incomingCricketRules, oversPerInnings };
     }
   } else if (resolvedSportConfig.cricketRules) {
     delete resolvedSportConfig.cricketRules;

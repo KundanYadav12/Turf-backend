@@ -63,24 +63,52 @@ async function getCricketTournamentInsights(tournamentPublicId) {
     matchIds
   );
 
-  const ballRows = await db.query(
-    `SELECT cb.id, cb.match_id, cb.innings_id, cb.over_id,
-            cb.striker_id, cb.non_striker_id, cb.bowler_id,
-            cb.runs_scored, cb.is_wide, cb.is_no_ball, cb.is_bye, cb.is_leg_bye,
-            cb.is_wicket, cb.wicket_type, cb.dismissed_player_id, cb.extra_runs,
-            uBat.full_name AS batter_name, uBat.profile_photo AS batter_photo,
-            uBowl.full_name AS bowler_name, uBowl.profile_photo AS bowler_photo,
-            tBat.name AS batting_team_name, tBowl.name AS bowling_team_name
-     FROM cricket_balls cb
-     LEFT JOIN users uBat ON cb.striker_id = uBat.id
-     LEFT JOIN users uBowl ON cb.bowler_id = uBowl.id
-     LEFT JOIN cricket_innings ci ON cb.innings_id = ci.id
-     LEFT JOIN teams tBat ON ci.batting_team_id = tBat.id
-     LEFT JOIN teams tBowl ON ci.bowling_team_id = tBowl.id
-     WHERE cb.match_id IN (${matchPlaceholders})
-     ORDER BY cb.id ASC`,
-    matchIds
-  );
+  let ballRows;
+  try {
+    ballRows = await db.query(
+      `SELECT cb.id, cb.match_id, cb.innings_id, cb.over_id,
+              cb.striker_id, cb.non_striker_id, cb.bowler_id,
+              cb.runs_scored, cb.is_wide, cb.is_no_ball, cb.is_bye, cb.is_leg_bye,
+              cb.is_wicket, cb.wicket_type, cb.dismissed_player_id, cb.extra_runs,
+              COALESCE(cb.bonus_runs, 0) AS bonus_runs, COALESCE(cb.penalty_runs, 0) AS penalty_runs,
+              uBat.full_name AS batter_name, uBat.profile_photo AS batter_photo,
+              uBowl.full_name AS bowler_name, uBowl.profile_photo AS bowler_photo,
+              tBat.name AS batting_team_name, tBowl.name AS bowling_team_name
+       FROM cricket_balls cb
+       LEFT JOIN users uBat ON cb.striker_id = uBat.id
+       LEFT JOIN users uBowl ON cb.bowler_id = uBowl.id
+       LEFT JOIN cricket_innings ci ON cb.innings_id = ci.id
+       LEFT JOIN teams tBat ON ci.batting_team_id = tBat.id
+       LEFT JOIN teams tBowl ON ci.bowling_team_id = tBowl.id
+       WHERE cb.match_id IN (${matchPlaceholders})
+       ORDER BY cb.id ASC`,
+      matchIds
+    );
+  } catch (qErr) {
+    if (qErr && (qErr.code === 'ER_BAD_FIELD_ERROR' || String(qErr.message || '').includes('Unknown column'))) {
+      ballRows = await db.query(
+        `SELECT cb.id, cb.match_id, cb.innings_id, cb.over_id,
+                cb.striker_id, cb.non_striker_id, cb.bowler_id,
+                cb.runs_scored, cb.is_wide, cb.is_no_ball, cb.is_bye, cb.is_leg_bye,
+                cb.is_wicket, cb.wicket_type, cb.dismissed_player_id, cb.extra_runs,
+                0 AS bonus_runs, 0 AS penalty_runs,
+                uBat.full_name AS batter_name, uBat.profile_photo AS batter_photo,
+                uBowl.full_name AS bowler_name, uBowl.profile_photo AS bowler_photo,
+                tBat.name AS batting_team_name, tBowl.name AS bowling_team_name
+         FROM cricket_balls cb
+         LEFT JOIN users uBat ON cb.striker_id = uBat.id
+         LEFT JOIN users uBowl ON cb.bowler_id = uBowl.id
+         LEFT JOIN cricket_innings ci ON cb.innings_id = ci.id
+         LEFT JOIN teams tBat ON ci.batting_team_id = tBat.id
+         LEFT JOIN teams tBowl ON ci.bowling_team_id = tBowl.id
+         WHERE cb.match_id IN (${matchPlaceholders})
+         ORDER BY cb.id ASC`,
+        matchIds
+      );
+    } else {
+      throw qErr;
+    }
+  }
 
   let totalRuns = 0;
   let totalWickets = 0;
@@ -99,6 +127,8 @@ async function getCricketTournamentInsights(tournamentPublicId) {
   const bowlMap = new Map();
   const fieldMap = new Map();
   const batInningsRuns = new Map(); // `${inningsId}:${playerId}` -> runs
+  const currentPartnershipByInnings = new Map(); // inningsId -> current partnership runs
+  const allPartnerships = [];
 
   const ensurePlayer = (map, id, name, teamName, photo, defaults) => {
     const key = Number(id);
@@ -118,6 +148,8 @@ async function getCricketTournamentInsights(tournamentPublicId) {
   for (const b of ballRows || []) {
     const runsScored = Number(b.runs_scored) || 0;
     const extraRuns = Number(b.extra_runs) || 0;
+    const bonusRuns = Number(b.bonus_runs) || 0;
+    const penaltyRuns = Number(b.penalty_runs) || 0;
     const isWide = Boolean(b.is_wide);
     const isNoBall = Boolean(b.is_no_ball);
     const isBye = Boolean(b.is_bye);
@@ -125,8 +157,18 @@ async function getCricketTournamentInsights(tournamentPublicId) {
     const isLegal = !isWide && !isNoBall;
     const isWicket = Boolean(b.is_wicket);
 
-    totalRuns += runsScored + extraRuns;
+    const ballNetTeamRuns = runsScored + extraRuns + bonusRuns - penaltyRuns;
+    totalRuns = Math.max(0, totalRuns + ballNetTeamRuns);
     totalExtras += extraRuns;
+
+    // Track partnership runs per innings
+    const nextPartnership = Math.max(0, (currentPartnershipByInnings.get(b.innings_id) || 0) + ballNetTeamRuns);
+    if (isWicket) {
+      allPartnerships.push(nextPartnership);
+      currentPartnershipByInnings.set(b.innings_id, 0);
+    } else {
+      currentPartnershipByInnings.set(b.innings_id, nextPartnership);
+    }
     if (isLegal) {
       totalBalls += 1;
       if (b.over_id) {
@@ -170,8 +212,9 @@ async function getCricketTournamentInsights(tournamentPublicId) {
       batInningsRuns.set(innKey, (batInningsRuns.get(innKey) || 0) + runsScored);
     }
 
-    if (isWicket && b.dismissed_player_id) {
-      const disEntry = batMap.get(Number(b.dismissed_player_id));
+    if (isWicket) {
+      const disId = Number(b.dismissed_player_id || b.striker_id);
+      const disEntry = disId ? batMap.get(disId) : null;
       if (disEntry) disEntry.dismissedSet.add(b.innings_id);
     }
 
@@ -232,13 +275,29 @@ async function getCricketTournamentInsights(tournamentPublicId) {
     else if (r >= 50) fifties += 1;
   }
 
-  // Fallback to inningsRows if no ball-by-ball rows exist yet
+  // Include any active/unbeaten partnerships at end of innings
+  for (const pRuns of currentPartnershipByInnings.values()) {
+    if (pRuns > 0) allPartnerships.push(pRuns);
+  }
+  let fiftyPartnerships = 0;
+  let hundredPartnerships = 0;
+  for (const pRuns of allPartnerships) {
+    if (pRuns >= 100) hundredPartnerships += 1;
+    else if (pRuns >= 50) fiftyPartnerships += 1;
+  }
+
+  // Fallback to inningsRows if no ball-by-ball rows exist yet, or reconcile authoritative innings total_runs
   if ((ballRows || []).length === 0 && (inningsRows || []).length > 0) {
     for (const inn of inningsRows) {
       totalRuns += Number(inn.total_runs) || 0;
       totalWickets += Number(inn.total_wickets) || 0;
       const parts = String(inn.total_overs_bowled || '0').split('.');
       totalBalls += ((parseInt(parts[0], 10) || 0) * 6) + (parseInt(parts[1], 10) || 0);
+    }
+  } else if ((inningsRows || []).length > 0) {
+    const inningsSumRuns = inningsRows.reduce((sum, inn) => sum + (Number(inn.total_runs) || 0), 0);
+    if (inningsSumRuns > 0) {
+      totalRuns = inningsSumRuns;
     }
   }
 
@@ -363,8 +422,8 @@ async function getCricketTournamentInsights(tournamentPublicId) {
       sixes: totalSixes,
       fifties,
       hundreds,
-      fiftyPartnerships: 0,
-      hundredPartnerships: 0,
+      fiftyPartnerships,
+      hundredPartnerships,
       maidens,
       dotBalls,
       catches,

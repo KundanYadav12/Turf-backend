@@ -287,7 +287,7 @@ router.post('/:id/toss', authenticateUser, requireScorerForMatch, async (req, re
     const {
       tossWinnerTeamId,
       tossDecision,
-      totalOvers = 20,
+      totalOvers,
       strikerId,
       nonStrikerId,
       bowlerId,
@@ -431,7 +431,8 @@ router.post('/:id/innings/second', authenticateUser, requireScorerForMatch, asyn
       userId: req.user.id,
       userRole: req.user.role
     });
-    res.json(result);
+    const state = await cricketScorerService.getScorerState(req.params.id);
+    res.json({ ...result, state });
   } catch (error) {
     next(error);
   }

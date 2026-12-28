@@ -8,6 +8,16 @@ const {
   formatPowerBallToastMessage
 } = require('../utils/powerBall');
 
+function extractOversPerInnings(sportConfig, fallback = 20) {
+  let cfg = sportConfig;
+  if (typeof cfg === 'string') {
+    try { cfg = JSON.parse(cfg); } catch { cfg = null; }
+  }
+  const raw = cfg?.cricketRules?.oversPerInnings ?? cfg?.cricketRules?.totalOvers ?? cfg?.oversPerInnings ?? cfg?.totalOvers;
+  const num = parseInt(raw, 10);
+  return Number.isFinite(num) && num >= 1 && num <= 99 ? num : fallback;
+}
+
 /**
  * Validates whether the authenticated user has permission to score the match.
  * ADMIN: Global access.
@@ -60,12 +70,13 @@ const getScorerState = async (matchPublicId) => {
   );
 
   // Cricket match record (toss, overs, current innings)
+  const tournamentOvers = extractOversPerInnings(m.tournament_sport_config, 20);
   let [cm] = await db.query('SELECT * FROM cricket_matches WHERE match_id = ?', [matchId]);
   if (!cm) {
-    // Auto-create default cricket match record if missing
+    // Auto-create default cricket match record using tournament's configured overs
     await db.query(
-      `INSERT INTO cricket_matches (match_id, total_overs, target_runs) VALUES (?, 20, NULL)`,
-      [matchId]
+      `INSERT INTO cricket_matches (match_id, total_overs, target_runs) VALUES (?, ?, NULL)`,
+      [matchId, tournamentOvers]
     );
     const [createdCm] = await db.query('SELECT * FROM cricket_matches WHERE match_id = ?', [matchId]);
     cm = createdCm;
@@ -271,9 +282,10 @@ const getScorerState = async (matchPublicId) => {
     });
   }
 
-  // Recent balls commentary stream
+  // Complete balls commentary stream (from 1st ball to latest ball)
   const recentBallsRaw = await db.query(
-    `SELECT cb.id, co.over_number, cb.ball_number, cb.runs_scored as runs, cb.is_wicket, cb.commentary,
+    `SELECT cb.id, co.over_number, cb.ball_number, cb.runs_scored as runs, cb.is_wicket,
+            cb.is_wide, cb.is_no_ball, cb.is_bye, cb.is_leg_bye, cb.extra_runs, cb.commentary,
             u_bowler.full_name as bowler_name, u_striker.full_name as striker_name
      FROM cricket_balls cb
      JOIN cricket_overs co ON cb.over_id = co.id
@@ -281,7 +293,7 @@ const getScorerState = async (matchPublicId) => {
      LEFT JOIN users u_striker ON cb.striker_id = u_striker.id
      WHERE cb.match_id = ?
      ORDER BY cb.id DESC
-     LIMIT 30`,
+     LIMIT 1000`,
     [matchId]
   );
 
@@ -357,7 +369,7 @@ const setupToss = async ({
   matchPublicId,
   tossWinnerTeamId,
   tossDecision, // 'BAT' | 'BOWL'
-  totalOvers = 20,
+  totalOvers = null,
   strikerId,
   nonStrikerId,
   bowlerId,
@@ -381,8 +393,17 @@ const setupToss = async ({
 
   return await db.transaction(async (conn) => {
     // Determine batting & bowling teams (support both integer team id and team uuid)
-    const [mRows] = await conn.query('SELECT team_a_id, team_b_id FROM tournament_matches WHERE id = ?', [matchInfo.id]);
+    const [mRows] = await conn.query(
+      `SELECT tm.team_a_id, tm.team_b_id, t.sport_config as tournament_sport_config
+       FROM tournament_matches tm
+       JOIN tournaments t ON tm.tournament_id = t.id
+       WHERE tm.id = ?`,
+      [matchInfo.id]
+    );
     const m = mRows[0];
+    const resolvedTotalOvers = (totalOvers !== null && totalOvers !== undefined && Number(totalOvers) > 0)
+      ? parseInt(totalOvers, 10)
+      : extractOversPerInnings(m.tournament_sport_config, 20);
     let tossWinner = null;
     const rawWinner = String(tossWinnerTeamId || '').trim();
     if (/^\d+$/.test(rawWinner)) {
@@ -401,25 +422,56 @@ const setupToss = async ({
     const resolveUserId = async (rawVal, teamId) => {
       const s = String(rawVal || '').trim();
       if (!s) return null;
+      let memberRow = null;
+
       if (/^\d+$/.test(s)) {
         const num = parseInt(s, 10);
         const [rows] = await conn.query(
-          `SELECT tm.user_id FROM team_members tm
-           WHERE tm.team_id = ? AND (tm.user_id = ? OR tm.id = ?) AND tm.user_id IS NOT NULL
+          `SELECT tm.id as member_id, tm.user_id, tm.player_name
+           FROM team_members tm
+           WHERE tm.team_id = ? AND (tm.user_id = ? OR tm.id = ?)
            ORDER BY (tm.user_id = ?) DESC
            LIMIT 1`,
           [teamId, num, num, num]
         );
-        return rows && rows.length > 0 ? Number(rows[0].user_id) : num;
+        if (rows && rows.length > 0) {
+          memberRow = rows[0];
+        } else {
+          // Verify num actually exists in users table before returning it
+          const [uRows] = await conn.query('SELECT id FROM users WHERE id = ? LIMIT 1', [num]);
+          return uRows && uRows.length > 0 ? Number(uRows[0].id) : null;
+        }
+      } else {
+        const [rows] = await conn.query(
+          `SELECT tm.id as member_id, tm.user_id, COALESCE(tm.player_name, u.full_name) as player_name
+           FROM team_members tm
+           LEFT JOIN users u ON tm.user_id = u.id
+           WHERE tm.team_id = ? AND (tm.player_name = ? OR u.full_name = ?)
+           LIMIT 1`,
+          [teamId, s, s]
+        );
+        if (rows && rows.length > 0) {
+          memberRow = rows[0];
+        }
       }
-      const [rows] = await conn.query(
-        `SELECT tm.user_id FROM team_members tm
-         LEFT JOIN users u ON tm.user_id = u.id
-         WHERE tm.team_id = ? AND (tm.player_name = ? OR u.full_name = ?) AND tm.user_id IS NOT NULL
-         LIMIT 1`,
-        [teamId, s, s]
+
+      if (!memberRow) return null;
+      if (memberRow.user_id) {
+        const [uCheck] = await conn.query('SELECT id FROM users WHERE id = ? LIMIT 1', [memberRow.user_id]);
+        if (uCheck && uCheck.length > 0) return Number(memberRow.user_id);
+      }
+
+      // Manual roster player with no linked users row yet: create lightweight roster user & link it
+      const playerName = (memberRow.player_name || s || 'Player').slice(0, 100);
+      const placeholderEmail = `roster-${memberRow.member_id}-${Date.now()}@player.local`;
+      const [uIns] = await conn.query(
+        `INSERT INTO users (full_name, email, password_hash, status)
+         VALUES (?, ?, 'ROSTER_PLAYER_NO_LOGIN', 'ACTIVE')`,
+        [playerName, placeholderEmail]
       );
-      return rows && rows.length > 0 ? Number(rows[0].user_id) : null;
+      const newUserId = Number(uIns.insertId);
+      await conn.query('UPDATE team_members SET user_id = ? WHERE id = ?', [newUserId, memberRow.member_id]);
+      return newUserId;
     };
 
     const resolvedStrikerId = await resolveUserId(strikerId, battingTeamId);
@@ -450,7 +502,7 @@ const setupToss = async ({
       await conn.query(
         `INSERT INTO cricket_matches (match_id, toss_winner_team_id, toss_decision, total_overs, current_innings_id, striker_id, non_striker_id, current_bowler_id)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        [matchInfo.id, tossWinner, tossDecision, totalOvers, inningsId, resolvedStrikerId, resolvedNonStrikerId, resolvedBowlerId]
+        [matchInfo.id, tossWinner, tossDecision, resolvedTotalOvers, inningsId, resolvedStrikerId, resolvedNonStrikerId, resolvedBowlerId]
       );
     } else {
       await conn.query(
@@ -463,14 +515,14 @@ const setupToss = async ({
              non_striker_id = ?,
              current_bowler_id = ?
          WHERE match_id = ?`,
-        [tossWinner, tossDecision, totalOvers, inningsId, resolvedStrikerId, resolvedNonStrikerId, resolvedBowlerId, matchInfo.id]
+        [tossWinner, tossDecision, resolvedTotalOvers, inningsId, resolvedStrikerId, resolvedNonStrikerId, resolvedBowlerId, matchInfo.id]
       );
     }
 
-    // Fetch player names for state
-    const [strikerRows] = await conn.query('SELECT id, full_name FROM users WHERE id = ?', [strikerId]);
-    const [nonStrikerRows] = await conn.query('SELECT id, full_name FROM users WHERE id = ?', [nonStrikerId]);
-    const [bowlerRows] = await conn.query('SELECT id, full_name FROM users WHERE id = ?', [bowlerId]);
+    // Fetch player names for state using resolved user IDs
+    const [strikerRows] = await conn.query('SELECT id, full_name FROM users WHERE id = ?', [resolvedStrikerId]);
+    const [nonStrikerRows] = await conn.query('SELECT id, full_name FROM users WHERE id = ?', [resolvedNonStrikerId]);
+    const [bowlerRows] = await conn.query('SELECT id, full_name FROM users WHERE id = ?', [resolvedBowlerId]);
     const [batTeamRows] = await conn.query('SELECT name FROM teams WHERE id = ?', [battingTeamId]);
 
     const striker = strikerRows[0];
@@ -591,6 +643,9 @@ const recordDelivery = async ({
 
   if (matchInfo.status === 'COMPLETED') {
     throw { statusCode: 400, message: 'Invalid Action: Match is already COMPLETED and cannot accept more balls.' };
+  }
+  if (matchInfo.status === 'INNINGS_BREAK') {
+    throw { statusCode: 400, message: '1st Innings is complete. Please start the 2nd Innings before scoring.' };
   }
 
   const isAuth = await checkScorerAuthorization(userId, userRole, matchInfo.id);
@@ -849,7 +904,7 @@ const recordDelivery = async ({
 
     // 6. Update Extras Breakdown
     if (isWide) state.extras.wide += totalBallRuns;
-    if (isNoBall) state.extras.noBall += (1 + extraRuns);
+    if (isNoBall) state.extras.noBall += extraRunsAdded;
     if (isBye) state.extras.bye += totalBallRuns;
     if (isLegBye) state.extras.legBye += totalBallRuns;
     state.extras.total += extraRunsAdded;
@@ -896,9 +951,9 @@ const recordDelivery = async ({
       if (batterRuns === 4) celebrationType = 'FOUR';
       if (batterRuns === 6) celebrationType = 'SIX';
     } else if (isBye) {
-      ballSymbol = `${runs}B`;
+      ballSymbol = `${extraRunsAdded}B`;
     } else if (isLegBye) {
-      ballSymbol = `${runs}Lb`;
+      ballSymbol = `${extraRunsAdded}LB`;
     } else {
       if (runs === 0) ballSymbol = '•';
       else if (runs === 4) {
@@ -1045,7 +1100,8 @@ const recordDelivery = async ({
           autoCommentary = `POWER BALL: Dot ball! No bonus or penalty.`;
         }
       } else {
-        autoCommentary = `${state.overs} ${state.bowler.name} to ${state.striker.name}: ${
+        const ballOverLabel = `${Math.max(0, (state.overNumber || 1) - 1)}.${state.legalBallsInOver || 0}`;
+        autoCommentary = `${ballOverLabel} ${state.bowler.name} to ${state.striker.name}: ${
           isWicket ? `OUT! (${wicketType})` :
           isWide ? `Wide ball (+${totalBallRuns} runs)` :
           isNoBall ? `No ball (+${totalBallRuns} runs)` :
@@ -1171,15 +1227,21 @@ const recordDelivery = async ({
     let resultSummary = null;
     let winnerTeamId = null;
 
+    // Determine dynamic max wickets for squad size (supports <11 player turf teams)
+    const [batSquadRows] = await conn.query('SELECT COUNT(*) as cnt FROM team_members WHERE team_id = ?', [state.battingTeamId]);
+    const squadCount = Number(batSquadRows?.[0]?.cnt || 0);
+    const maxWickets = squadCount >= 2 ? Math.min(10, squadCount - 1) : 10;
+    const isAllOut = state.wickets >= maxWickets || (isWicket && !newBatterId);
+
     // Check if 2nd Innings Target Reached (Team won by wickets)
     if (state.innings === 2 && m.target_runs && state.totalRuns >= m.target_runs) {
       matchStatus = 'COMPLETED';
-      const wicketsInHand = 10 - state.wickets;
+      const wicketsInHand = Math.max(1, maxWickets + 1 - state.wickets);
       resultSummary = `${state.battingTeamName} won by ${wicketsInHand} wicket${wicketsInHand > 1 ? 's' : ''}!`;
       winnerTeamId = state.battingTeamId;
     }
     // Check All Out or Overs Finished in 2nd Innings
-    else if (state.innings === 2 && (state.wickets >= 10 || totalLegalBalls >= (m.total_overs || 20) * 6)) {
+    else if (state.innings === 2 && (isAllOut || totalLegalBalls >= (m.total_overs || 20) * 6)) {
       matchStatus = 'COMPLETED';
       if (state.totalRuns >= m.target_runs) {
         winnerTeamId = state.battingTeamId;
@@ -1194,14 +1256,19 @@ const recordDelivery = async ({
         resultSummary = `${bowlTeam ? bowlTeam.name : 'Opponent'} won by ${runsDiff} run${runsDiff > 1 ? 's' : ''}!`;
       }
     }
-    // Check 1st Innings End (10 Wickets or Overs Complete)
-    else if (state.innings === 1 && (state.wickets >= 10 || totalLegalBalls >= (m.total_overs || 20) * 6)) {
+    // Check 1st Innings End (All Out or Overs Complete)
+    else if (state.innings === 1 && (isAllOut || totalLegalBalls >= (m.total_overs || 20) * 6)) {
       matchStatus = 'INNINGS_BREAK';
       const target = state.totalRuns + 1;
       state.target = target;
       subtext = `Innings Break. Target set to ${target} runs`;
       await conn.query('UPDATE cricket_matches SET target_runs = ? WHERE match_id = ?', [target, matchInfo.id]);
       await conn.query('UPDATE cricket_innings SET is_completed = 1 WHERE id = ?', [m.current_innings_id]);
+    }
+
+    if (matchStatus !== 'LIVE') {
+      overCompleted = false;
+      state.overCompleted = false;
     }
 
     // 16. Update Tournament Matches (including team_a_score / team_b_score for standings & overview)
@@ -1596,6 +1663,55 @@ const startSecondInnings = async ({
     const bowlingTeamId = prevState.battingTeamId;
     const target = (prevState.totalRuns || 0) + 1;
 
+    const resolvePlayerId = async (rawVal, teamId) => {
+      const s = String(rawVal || '').trim();
+      if (!s) return null;
+      let memberRow = null;
+      if (/^\d+$/.test(s)) {
+        const num = parseInt(s, 10);
+        const [rows] = await conn.query(
+          `SELECT tm.id as member_id, tm.user_id, tm.player_name FROM team_members tm
+           WHERE tm.team_id = ? AND (tm.user_id = ? OR tm.id = ?)
+           ORDER BY (tm.user_id = ?) DESC LIMIT 1`,
+          [teamId, num, num, num]
+        );
+        if (rows && rows.length > 0) memberRow = rows[0];
+        else {
+          const [uRows] = await conn.query('SELECT id FROM users WHERE id = ? LIMIT 1', [num]);
+          return uRows && uRows.length > 0 ? Number(uRows[0].id) : null;
+        }
+      } else {
+        const [rows] = await conn.query(
+          `SELECT tm.id as member_id, tm.user_id, COALESCE(tm.player_name, u.full_name) as player_name
+           FROM team_members tm LEFT JOIN users u ON tm.user_id = u.id
+           WHERE tm.team_id = ? AND (tm.player_name = ? OR u.full_name = ?) LIMIT 1`,
+          [teamId, s, s]
+        );
+        if (rows && rows.length > 0) memberRow = rows[0];
+      }
+      if (!memberRow) return null;
+      if (memberRow.user_id) {
+        const [uCheck] = await conn.query('SELECT id FROM users WHERE id = ? LIMIT 1', [memberRow.user_id]);
+        if (uCheck && uCheck.length > 0) return Number(memberRow.user_id);
+      }
+      const playerName = (memberRow.player_name || s || 'Player').slice(0, 100);
+      const placeholderEmail = `roster-${memberRow.member_id}-${Date.now()}@player.local`;
+      const [uIns] = await conn.query(
+        `INSERT INTO users (full_name, email, password_hash, status) VALUES (?, ?, 'ROSTER_PLAYER_NO_LOGIN', 'ACTIVE')`,
+        [playerName, placeholderEmail]
+      );
+      const newUserId = Number(uIns.insertId);
+      await conn.query('UPDATE team_members SET user_id = ? WHERE id = ?', [newUserId, memberRow.member_id]);
+      return newUserId;
+    };
+
+    const resolvedStrikerId = await resolvePlayerId(strikerId, battingTeamId);
+    const resolvedNonStrikerId = await resolvePlayerId(nonStrikerId, battingTeamId);
+    const resolvedBowlerId = await resolvePlayerId(bowlerId, bowlingTeamId);
+    if (!resolvedStrikerId || !resolvedNonStrikerId || !resolvedBowlerId) {
+      throw { statusCode: 400, message: 'Please select opening striker, non-striker, and bowler for 2nd innings.' };
+    }
+
     // Create 2nd Innings record
     const [innResult] = await conn.query(
       `INSERT INTO cricket_innings (match_id, innings_number, batting_team_id, bowling_team_id, total_runs, total_wickets, total_overs_bowled, is_completed)
@@ -1608,19 +1724,19 @@ const startSecondInnings = async ({
     const [overResult] = await conn.query(
       `INSERT INTO cricket_overs (innings_id, over_number, bowler_id, total_runs, wickets_in_over)
        VALUES (?, 1, ?, 0, 0)`,
-      [inningsId, bowlerId]
+      [inningsId, resolvedBowlerId]
     );
 
     await conn.query(
       `UPDATE cricket_matches 
        SET current_innings_id = ?, target_runs = ?, striker_id = ?, non_striker_id = ?, current_bowler_id = ?
        WHERE match_id = ?`,
-      [inningsId, target, strikerId, nonStrikerId, bowlerId, matchInfo.id]
+      [inningsId, target, resolvedStrikerId, resolvedNonStrikerId, resolvedBowlerId, matchInfo.id]
     );
 
-    const [strikerRows] = await conn.query('SELECT id, full_name FROM users WHERE id = ?', [strikerId]);
-    const [nonStrikerRows] = await conn.query('SELECT id, full_name FROM users WHERE id = ?', [nonStrikerId]);
-    const [bowlerRows] = await conn.query('SELECT id, full_name FROM users WHERE id = ?', [bowlerId]);
+    const [strikerRows] = await conn.query('SELECT id, full_name FROM users WHERE id = ?', [resolvedStrikerId]);
+    const [nonStrikerRows] = await conn.query('SELECT id, full_name FROM users WHERE id = ?', [resolvedNonStrikerId]);
+    const [bowlerRows] = await conn.query('SELECT id, full_name FROM users WHERE id = ?', [resolvedBowlerId]);
     const [batTeamRows] = await conn.query('SELECT name FROM teams WHERE id = ?', [battingTeamId]);
 
     const striker = strikerRows[0];
