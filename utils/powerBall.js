@@ -283,7 +283,7 @@ function calculatePowerBallBallOutcome({
     bowlerRunsConceded = extrasTotal;
   } else if (isNoBall) {
     extrasTotal = 1 + extRuns;
-    bowlerRunsConceded = 1 + batRuns + extRuns;
+    bowlerRunsConceded = 1 + batRuns + (isBye || isLegBye ? 0 : extRuns);
   } else if (isBye || isLegBye) {
     extrasTotal = Math.max(0, toWholeInt(runsOffBat, 0)) + extRuns;
     bowlerRunsConceded = 0;
