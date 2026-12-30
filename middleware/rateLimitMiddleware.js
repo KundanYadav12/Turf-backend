@@ -24,12 +24,17 @@ function createRateLimiter({ windowMs = 15 * 60 * 1000, max = 20, message = 'Too
         .toString()
         .split(',')[0]
         .trim();
+    const bucketKey = req.user?.id ? `user:${req.user.id}` : `ip:${clientIp}`;
 
     const now = Date.now();
-    let entry = hits.get(clientIp);
+    let entry = hits.get(bucketKey);
     if (!entry || now - entry.windowStart >= windowMs) {
+      if (hits.size >= 100000) {
+        const firstKey = hits.keys().next().value;
+        if (firstKey !== undefined) hits.delete(firstKey);
+      }
       entry = { count: 1, windowStart: now };
-      hits.set(clientIp, entry);
+      hits.set(bucketKey, entry);
       return next();
     }
 
@@ -69,6 +74,11 @@ const apiRateLimiter = createRateLimiter({
       url.includes('/toss') ||
       url.includes('/scorer') ||
       url.includes('/innings/') ||
+      url.includes('/super-over') ||
+      url.includes('/complete') ||
+      url.includes('/cricket-summary') ||
+      url.includes('/events') ||
+      url.includes('/stream/status') ||
       url.includes('/pickleball') ||
       url.includes('/badminton') ||
       url.includes('/football') ||

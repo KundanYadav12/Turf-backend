@@ -12,20 +12,43 @@ const { getIO } = require('../services/socketService');
 // Prevents duplicate score points from rapid double-clicks and guarantees strict sequential execution
 const matchScoringMutexes = new Map();
 const recentScoringActionSignatures = new Map();
+const processedClientEvents = new Map(); // clientEventId -> { result, ts } for safe network retries
+
+function getProcessedClientEvent(matchId, clientEventId) {
+  if (!clientEventId) return null;
+  const key = `${matchId}:${clientEventId}`;
+  const entry = processedClientEvents.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.ts > 5 * 60 * 1000) {
+    processedClientEvents.delete(key);
+    return null;
+  }
+  return entry.result;
+}
+
+function setProcessedClientEvent(matchId, clientEventId, result) {
+  if (!clientEventId) return;
+  if (processedClientEvents.size >= 50000) {
+    const firstKey = processedClientEvents.keys().next().value;
+    if (firstKey !== undefined) processedClientEvents.delete(firstKey);
+  }
+  processedClientEvents.set(`${matchId}:${clientEventId}`, { result, ts: Date.now() });
+}
 
 async function withMatchLock(matchId, actionFn) {
   const key = String(matchId).trim();
   const prevPromise = matchScoringMutexes.get(key) || Promise.resolve();
   let release;
   const nextLockPromise = new Promise((resolve) => { release = resolve; });
-  matchScoringMutexes.set(key, prevPromise.then(() => nextLockPromise));
+  const chain = prevPromise.then(() => nextLockPromise);
+  matchScoringMutexes.set(key, chain);
 
   try {
     await prevPromise;
     return await actionFn();
   } finally {
     release();
-    if (matchScoringMutexes.get(key) === nextLockPromise) {
+    if (matchScoringMutexes.get(key) === chain) {
       matchScoringMutexes.delete(key);
     }
   }
@@ -326,10 +349,16 @@ router.post('/:id/deliveries', authenticateUser, requireScorerForMatch, async (r
       dismissedPlayerId = null,
       fielderId = null,
       newBatterId = null,
-      commentary = null
+      commentary = null,
+      clientEventId = null
     } = req.body;
 
     const result = await withMatchLock(req.params.id, async () => {
+      const cached = getProcessedClientEvent(req.params.id, clientEventId);
+      if (cached) {
+        return cached;
+      }
+
       const rec = await cricketScorerService.recordDelivery({
         matchPublicId: req.params.id,
         runs,
@@ -345,7 +374,9 @@ router.post('/:id/deliveries', authenticateUser, requireScorerForMatch, async (r
         userRole: req.user.role
       });
       const state = await cricketScorerService.getScorerState(req.params.id);
-      return { ...rec, state };
+      const responsePayload = { ...rec, state };
+      setProcessedClientEvent(req.params.id, clientEventId, responsePayload);
+      return responsePayload;
     });
 
     res.json(result);
@@ -423,16 +454,43 @@ router.post('/:id/cricket/undo', authenticateUser, async (req, res, next) => {
 router.post('/:id/innings/second', authenticateUser, requireScorerForMatch, async (req, res, next) => {
   try {
     const { strikerId, nonStrikerId, bowlerId } = req.body;
-    const result = await cricketScorerService.startSecondInnings({
-      matchPublicId: req.params.id,
-      strikerId,
-      nonStrikerId,
-      bowlerId,
-      userId: req.user.id,
-      userRole: req.user.role
+    const payload = await withMatchLock(req.params.id, async () => {
+      const result = await cricketScorerService.startSecondInnings({
+        matchPublicId: req.params.id,
+        strikerId,
+        nonStrikerId,
+        bowlerId,
+        userId: req.user.id,
+        userRole: req.user.role
+      });
+      const state = await cricketScorerService.getScorerState(req.params.id);
+      return { ...result, state };
     });
-    const state = await cricketScorerService.getScorerState(req.params.id);
-    res.json({ ...result, state });
+    res.json(payload);
+  } catch (error) {
+    next(error);
+  }
+});
+
+// 9b. POST /api/matches/:id/super-over - Start Optional Super Over when match is tied (Protected)
+router.post('/:id/super-over', authenticateUser, requireScorerForMatch, async (req, res, next) => {
+  try {
+    const { battingTeamId, strikerId, nonStrikerId, bowlerId, powerBallEnabled } = req.body;
+    const payload = await withMatchLock(req.params.id, async () => {
+      const result = await cricketScorerService.startSuperOver({
+        matchPublicId: req.params.id,
+        battingTeamId,
+        strikerId,
+        nonStrikerId,
+        bowlerId,
+        powerBallEnabled: Boolean(powerBallEnabled),
+        userId: req.user.id,
+        userRole: req.user.role
+      });
+      const state = await cricketScorerService.getScorerState(req.params.id);
+      return { ...result, state };
+    });
+    res.json(payload);
   } catch (error) {
     next(error);
   }
@@ -750,7 +808,7 @@ async function handleToggleTrackPlayerPoints(req, res, next) {
     if (match.sport_state) {
       try {
         sportState = typeof match.sport_state === 'string' ? JSON.parse(match.sport_state) : match.sport_state;
-      } catch (e) {}
+      } catch (e) { }
     }
     sportState.trackPlayerPoints = isEnabled;
 

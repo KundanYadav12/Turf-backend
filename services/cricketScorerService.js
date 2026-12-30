@@ -18,6 +18,25 @@ function extractOversPerInnings(sportConfig, fallback = 20) {
   return Number.isFinite(num) && num >= 1 && num <= 99 ? num : fallback;
 }
 
+function getEffectivePowerBallConfig(rawConfig, state) {
+  if (state?.isSuperOver && state?.superOverPowerBallEnabled) {
+    if (rawConfig?.enabled) {
+      return { ...rawConfig, startOver: 1, endOver: 1 };
+    }
+    return {
+      enabled: true,
+      startOver: 1,
+      endOver: 1,
+      ballNumbers: [6],
+      teamMultiplier: 2,
+      wicketPenalty: 5,
+      penaltyOnRunOut: true,
+      floorAtZero: true
+    };
+  }
+  return rawConfig;
+}
+
 /**
  * Validates whether the authenticated user has permission to score the match.
  * ADMIN: Global access.
@@ -114,14 +133,17 @@ const getScorerState = async (matchPublicId) => {
     state = {};
   }
 
-  const powerBallConfig = extractPowerBallConfig(m.tournament_sport_config);
+  const rawPowerBallConfig = extractPowerBallConfig(m.tournament_sport_config);
+  const powerBallConfig = getEffectivePowerBallConfig(rawPowerBallConfig, state);
+  const effectiveMatchOvers = state.isSuperOver ? 1 : (cm.total_overs || 20);
   const currentOverNum = state.overNumber || (Math.floor(parseFloat(state.overs || 0)) + 1);
   const legalCompleted = state.legalBallsInOver !== undefined ? state.legalBallsInOver : Math.round((parseFloat(state.overs || 0) % 1) * 10);
   const nextBallSlot = legalCompleted >= 6 ? 1 : legalCompleted + 1;
   const nextOverForDisplay = legalCompleted >= 6 ? currentOverNum + 1 : currentOverNum;
   const nextPowerBallInfo = getPowerBallInfo(powerBallConfig, nextOverForDisplay, nextBallSlot, {
-    matchOvers: cm.total_overs || 20,
-    isSuperOver: Boolean(state.isSuperOver)
+    matchOvers: effectiveMatchOvers,
+    isSuperOver: Boolean(state.isSuperOver),
+    superOverPowerBallEnabled: Boolean(state.superOverPowerBallEnabled)
   });
 
   // Calculate or reconstruct current match state
@@ -181,6 +203,12 @@ const getScorerState = async (matchPublicId) => {
     live_subtext: m.live_subtext,
     result_summary: m.result_summary,
     resultSummary: m.result_summary,
+    isSuperOver: Boolean(state.isSuperOver),
+    superOverNumber: state.superOverNumber || 0,
+    superOverPhase: state.superOverPhase || 0,
+    superOverPowerBallEnabled: Boolean(state.superOverPowerBallEnabled),
+    isTied: Boolean(m.status === 'COMPLETED' && !m.winner_team_id && /TIED/i.test(m.result_summary || '')),
+    canStartSuperOver: Boolean(m.status === 'COMPLETED' && !m.winner_team_id && /TIED/i.test(m.result_summary || '')),
     sport_state: state
   };
 
@@ -966,7 +994,9 @@ const recordDelivery = async ({
     const facingNonStriker = { id: state.nonStriker.id, name: state.nonStriker.name };
 
     // 2. Determine Legal Ball, Team Runs, Bowler Runs, Batter Runs (with Power Ball engine)
-    const powerBallConfig = extractPowerBallConfig(m.tournament_sport_config);
+    const rawPowerBallConfig = extractPowerBallConfig(m.tournament_sport_config);
+    const powerBallConfig = getEffectivePowerBallConfig(rawPowerBallConfig, state);
+    const effectiveMatchOvers = state.isSuperOver ? 1 : (m.total_overs || 20);
     const isWide = extraType === 'WIDE';
     const isNoBall = extraType === 'NO_BALL' || extraType === 'NO_BALL_BYE' || extraType === 'NO_BALL_LEG_BYE';
     const isBye = extraType === 'BYE' || extraType === 'NO_BALL_BYE';
@@ -985,7 +1015,8 @@ const recordDelivery = async ({
       isWicket,
       wicketType,
       isSuperOver: Boolean(state.isSuperOver),
-      matchOvers: m.total_overs || 20
+      superOverPowerBallEnabled: Boolean(state.superOverPowerBallEnabled),
+      matchOvers: effectiveMatchOvers
     });
 
     const isLegalBall = pbOutcome.isLegalBall;
@@ -1019,20 +1050,20 @@ const recordDelivery = async ({
     state.powerBallPenaltyTotal = (state.powerBallPenaltyTotal || 0) + penaltyRuns;
     state.lastPowerBallEvent = isPowerBall
       ? {
-          isPowerBall: true,
+        isPowerBall: true,
+        batterRuns,
+        bonusRuns,
+        penaltyRuns,
+        isWicket: Boolean(isWicket),
+        message: formatPowerBallToastMessage({
+          isPowerBall,
           batterRuns,
           bonusRuns,
           penaltyRuns,
-          isWicket: Boolean(isWicket),
-          message: formatPowerBallToastMessage({
-            isPowerBall,
-            batterRuns,
-            bonusRuns,
-            penaltyRuns,
-            isWicket: Boolean(isWicket)
-          }),
-          timestamp: Date.now()
-        }
+          isWicket: Boolean(isWicket)
+        }),
+        timestamp: Date.now()
+      }
       : null;
     if (isWicket) {
       state.wickets += 1;
@@ -1120,8 +1151,9 @@ const recordDelivery = async ({
     const nextOverNumPreview = overCompleted ? (state.overNumber || 1) + 1 : (state.overNumber || 1);
     const nextLegalBallPreview = overCompleted ? 1 : (state.legalBallsInOver || 0) + 1;
     const nextPbInfo = getPowerBallInfo(powerBallConfig, nextOverNumPreview, nextLegalBallPreview, {
-      matchOvers: m.total_overs || 20,
-      isSuperOver: Boolean(state.isSuperOver)
+      matchOvers: effectiveMatchOvers,
+      isSuperOver: Boolean(state.isSuperOver),
+      superOverPowerBallEnabled: Boolean(state.superOverPowerBallEnabled)
     });
     state.nextPowerBallInfo = {
       ...nextPbInfo,
@@ -1218,9 +1250,10 @@ const recordDelivery = async ({
     const totalLegalBalls = (completedOvers * 6) + currentBalls;
     state.crr = totalLegalBalls > 0 ? parseFloat(((state.totalRuns / totalLegalBalls) * 6).toFixed(2)) : '0.00';
 
-    if (state.innings === 2 && m.target_runs) {
+    const isChasePhase = (state.isSuperOver ? state.superOverPhase === 2 : state.innings === 2) && m.target_runs;
+    if (isChasePhase) {
       const runsRemaining = Math.max(0, m.target_runs - state.totalRuns);
-      const totalBallsInMatch = (m.total_overs || 20) * 6;
+      const totalBallsInMatch = effectiveMatchOvers * 6;
       const ballsRemaining = Math.max(0, totalBallsInMatch - totalLegalBalls);
       state.rrr = ballsRemaining > 0 ? parseFloat(((runsRemaining / ballsRemaining) * 6).toFixed(2)) : '0.00';
       state.runsRemaining = runsRemaining;
@@ -1247,19 +1280,18 @@ const recordDelivery = async ({
         }
       } else {
         const ballOverLabel = `${Math.max(0, (state.overNumber || 1) - 1)}.${state.legalBallsInOver || 0}`;
-        autoCommentary = `${ballOverLabel} ${state.bowler.name} to ${facingStriker.name}: ${
-          isWicket ? `OUT! (${wicketType})` :
-          isWide ? `Wide ball (+${totalBallRuns} run${totalBallRuns > 1 ? 's' : ''})` :
-          isNoBall && isBye ? `No ball + ${extraRuns} bye${extraRuns > 1 ? 's' : ''} (+${totalBallRuns} team run${totalBallRuns > 1 ? 's' : ''})` :
-          isNoBall && isLegBye ? `No ball + ${extraRuns} leg bye${extraRuns > 1 ? 's' : ''} (+${totalBallRuns} team run${totalBallRuns > 1 ? 's' : ''})` :
-          isNoBall ? `No ball${batterRuns > 0 ? ` + ${batterRuns} bat run${batterRuns > 1 ? 's' : ''}` : ''} (+${totalBallRuns} run${totalBallRuns > 1 ? 's' : ''})` :
-          isBye ? `${extraRunsAdded} bye${extraRunsAdded > 1 ? 's' : ''}.` :
-          isLegBye ? `${extraRunsAdded} leg bye${extraRunsAdded > 1 ? 's' : ''}.` :
-          runs === 4 ? 'FOUR! Cracking shot through the boundary.' :
-          runs === 6 ? 'SIX! Massive hit towering over the ropes.' :
-          runs === 0 ? 'Dot ball. Defended cleanly.' :
-          `${runs} run${runs > 1 ? 's' : ''} taken.`
-        }`;
+        autoCommentary = `${ballOverLabel} ${state.bowler.name} to ${facingStriker.name}: ${isWicket ? `OUT! (${wicketType})` :
+            isWide ? `Wide ball (+${totalBallRuns} run${totalBallRuns > 1 ? 's' : ''})` :
+              isNoBall && isBye ? `No ball + ${extraRuns} bye${extraRuns > 1 ? 's' : ''} (+${totalBallRuns} team run${totalBallRuns > 1 ? 's' : ''})` :
+                isNoBall && isLegBye ? `No ball + ${extraRuns} leg bye${extraRuns > 1 ? 's' : ''} (+${totalBallRuns} team run${totalBallRuns > 1 ? 's' : ''})` :
+                  isNoBall ? `No ball${batterRuns > 0 ? ` + ${batterRuns} bat run${batterRuns > 1 ? 's' : ''}` : ''} (+${totalBallRuns} run${totalBallRuns > 1 ? 's' : ''})` :
+                    isBye ? `${extraRunsAdded} bye${extraRunsAdded > 1 ? 's' : ''}.` :
+                      isLegBye ? `${extraRunsAdded} leg bye${extraRunsAdded > 1 ? 's' : ''}.` :
+                        runs === 4 ? 'FOUR! Cracking shot through the boundary.' :
+                          runs === 6 ? 'SIX! Massive hit towering over the ropes.' :
+                            runs === 0 ? 'Dot ball. Defended cleanly.' :
+                              `${runs} run${runs > 1 ? 's' : ''} taken.`
+          }`;
       }
     }
 
@@ -1368,50 +1400,61 @@ const recordDelivery = async ({
 
     // 15. Check Innings or Match End Conditions
     const scoreSummary = `${state.totalRuns}/${state.wickets} (${state.overs} ov)`;
-    let subtext = `${state.battingTeamName} Batting`;
-    if (state.innings === 2 && m.target_runs) {
-      subtext = `Target ${m.target_runs} | Need ${state.runsRemaining} runs in ${state.ballsRemaining} balls`;
+    let subtext = state.isSuperOver
+      ? `Super Over • ${state.battingTeamName} Batting`
+      : `${state.battingTeamName} Batting`;
+    if (isChasePhase) {
+      subtext = `${state.isSuperOver ? 'Super Over • ' : ''}Target ${m.target_runs} | Need ${state.runsRemaining} runs in ${state.ballsRemaining} balls`;
     }
 
     let matchStatus = 'LIVE';
     let resultSummary = null;
     let winnerTeamId = null;
 
-    // Determine dynamic max wickets for squad size (supports <11 player turf teams)
+    // Determine dynamic max wickets for squad size (supports <11 player turf teams; Super Over is 2 wickets)
     const [batSquadRows] = await conn.query('SELECT COUNT(*) as cnt FROM team_members WHERE team_id = ?', [state.battingTeamId]);
     const squadCount = Number(batSquadRows?.[0]?.cnt || 0);
-    const maxWickets = squadCount >= 2 ? Math.min(10, squadCount - 1) : 10;
+    const regularMaxWickets = squadCount >= 2 ? Math.min(10, squadCount - 1) : 10;
+    const maxWickets = state.isSuperOver ? Math.min(2, regularMaxWickets) : regularMaxWickets;
     const isAllOut = state.wickets >= maxWickets || (isWicket && !newBatterId);
+    const isFirstInningsPhase = state.isSuperOver ? state.superOverPhase === 1 : state.innings === 1;
+    const isSecondInningsPhase = state.isSuperOver ? state.superOverPhase === 2 : state.innings === 2;
 
-    // Check if 2nd Innings Target Reached (Team won by wickets)
-    if (state.innings === 2 && m.target_runs && state.totalRuns >= m.target_runs) {
+    // Check if 2nd Innings / Super Over Chase Target Reached
+    if (isSecondInningsPhase && m.target_runs && state.totalRuns >= m.target_runs) {
       matchStatus = 'COMPLETED';
       const wicketsInHand = Math.max(1, maxWickets + 1 - state.wickets);
-      resultSummary = `${state.battingTeamName} won by ${wicketsInHand} wicket${wicketsInHand > 1 ? 's' : ''}!`;
+      resultSummary = state.isSuperOver
+        ? `${state.battingTeamName} won via Super Over!`
+        : `${state.battingTeamName} won by ${wicketsInHand} wicket${wicketsInHand > 1 ? 's' : ''}!`;
       winnerTeamId = state.battingTeamId;
     }
-    // Check All Out or Overs Finished in 2nd Innings
-    else if (state.innings === 2 && (isAllOut || totalLegalBalls >= (m.total_overs || 20) * 6)) {
+    // Check All Out or Overs Finished in 2nd Innings / Super Over Chase
+    else if (isSecondInningsPhase && (isAllOut || totalLegalBalls >= effectiveMatchOvers * 6)) {
       matchStatus = 'COMPLETED';
       if (state.totalRuns >= m.target_runs) {
         winnerTeamId = state.battingTeamId;
-        resultSummary = `${state.battingTeamName} won!`;
+        resultSummary = state.isSuperOver ? `${state.battingTeamName} won via Super Over!` : `${state.battingTeamName} won!`;
       } else if (state.totalRuns === m.target_runs - 1) {
-        resultSummary = 'MATCH TIED!';
+        resultSummary = state.isSuperOver ? 'MATCH TIED (Super Over)!' : 'MATCH TIED!';
       } else {
         winnerTeamId = state.bowlingTeamId;
         const [bowlTeamRows] = await conn.query('SELECT name FROM teams WHERE id = ?', [state.bowlingTeamId]);
         const bowlTeam = bowlTeamRows && bowlTeamRows[0];
         const runsDiff = (m.target_runs - 1) - state.totalRuns;
-        resultSummary = `${bowlTeam ? bowlTeam.name : 'Opponent'} won by ${runsDiff} run${runsDiff > 1 ? 's' : ''}!`;
+        resultSummary = state.isSuperOver
+          ? `${bowlTeam ? bowlTeam.name : 'Opponent'} won via Super Over!`
+          : `${bowlTeam ? bowlTeam.name : 'Opponent'} won by ${runsDiff} run${runsDiff > 1 ? 's' : ''}!`;
       }
     }
-    // Check 1st Innings End (All Out or Overs Complete)
-    else if (state.innings === 1 && (isAllOut || totalLegalBalls >= (m.total_overs || 20) * 6)) {
+    // Check 1st Innings / Super Over 1st Innings End (All Out or Overs Complete)
+    else if (isFirstInningsPhase && (isAllOut || totalLegalBalls >= effectiveMatchOvers * 6)) {
       matchStatus = 'INNINGS_BREAK';
       const target = state.totalRuns + 1;
       state.target = target;
-      subtext = `Innings Break. Target set to ${target} runs`;
+      subtext = state.isSuperOver
+        ? `Super Over Break. Target set to ${target} runs`
+        : `Innings Break. Target set to ${target} runs`;
       await conn.query('UPDATE cricket_matches SET target_runs = ? WHERE match_id = ?', [target, matchInfo.id]);
       await conn.query('UPDATE cricket_innings SET is_completed = 1 WHERE id = ?', [m.current_innings_id]);
     }
@@ -1442,9 +1485,9 @@ const recordDelivery = async ({
         subtext,
         JSON.stringify(state),
         matchStatus,
-        isTeamABatting ? 1 : 0,
+        (!state.isSuperOver && isTeamABatting) ? 1 : 0,
         state.totalRuns,
-        !isTeamABatting ? 1 : 0,
+        (!state.isSuperOver && !isTeamABatting) ? 1 : 0,
         state.totalRuns,
         winnerTeamId,
         resultSummary,
@@ -1862,11 +1905,15 @@ const startSecondInnings = async ({
       throw { statusCode: 400, message: 'Please select opening striker, non-striker, and bowler for 2nd innings.' };
     }
 
-    // Create 2nd Innings record
+    const isSuperOver = Boolean(prevState?.isSuperOver);
+    const nextInningsNumber = isSuperOver ? (Number(prevState.innings) || 3) + 1 : 2;
+    const effectiveOvers = isSuperOver ? 1 : (cm.total_overs || 20);
+
+    // Create 2nd Innings (or Super Over Chase Innings) record
     const [innResult] = await conn.query(
       `INSERT INTO cricket_innings (match_id, innings_number, batting_team_id, bowling_team_id, total_runs, total_wickets, total_overs_bowled, is_completed)
-       VALUES (?, 2, ?, ?, 0, 0, 0.0, 0)`,
-      [matchInfo.id, battingTeamId, bowlingTeamId]
+       VALUES (?, ?, ?, ?, 0, 0, 0.0, 0)`,
+      [matchInfo.id, nextInningsNumber, battingTeamId, bowlingTeamId]
     );
     const inningsId = innResult.insertId;
 
@@ -1895,7 +1942,11 @@ const startSecondInnings = async ({
     const batTeam = batTeamRows[0];
 
     const state = {
-      innings: 2,
+      innings: nextInningsNumber,
+      isSuperOver,
+      superOverNumber: isSuperOver ? (prevState.superOverNumber || 1) : 0,
+      superOverPhase: isSuperOver ? 2 : 0,
+      superOverPowerBallEnabled: isSuperOver ? Boolean(prevState.superOverPowerBallEnabled) : false,
       battingTeamId,
       battingTeamName: batTeam.name,
       bowlingTeamId,
@@ -1907,7 +1958,7 @@ const startSecondInnings = async ({
       currentOverId: overResult.insertId,
       target,
       runsRemaining: target,
-      ballsRemaining: (cm.total_overs || 20) * 6,
+      ballsRemaining: effectiveOvers * 6,
       striker: { id: striker.id, name: striker.full_name, runs: 0, balls: 0, fours: 0, sixes: 0, strikeRate: 0.0 },
       nonStriker: { id: nonStriker.id, name: nonStriker.full_name, runs: 0, balls: 0, fours: 0, sixes: 0, strikeRate: 0.0 },
       bowler: { id: bowler.id, name: bowler.full_name, overs: '0.0', maidens: 0, runs: 0, wickets: 0, economy: 0.0 },
@@ -1919,7 +1970,7 @@ const startSecondInnings = async ({
       extras: { wide: 0, noBall: 0, bye: 0, legBye: 0, penalty: 0, total: 0 },
       partnership: { runs: 0, balls: 0 },
       crr: '0.00',
-      rrr: ((target / (cm.total_overs || 20))).toFixed(2),
+      rrr: ((target / effectiveOvers)).toFixed(2),
       battersList: [
         { id: striker.id, name: striker.full_name, runs: 0, balls: 0, fours: 0, sixes: 0, strikeRate: 0.0, isOut: false, dismissal: 'Not Out' },
         { id: nonStriker.id, name: nonStriker.full_name, runs: 0, balls: 0, fours: 0, sixes: 0, strikeRate: 0.0, isOut: false, dismissal: 'Not Out' }
@@ -1931,7 +1982,7 @@ const startSecondInnings = async ({
     };
 
     const summary = '0/0 (0.0 ov)';
-    const subtext = `Target ${target} | Need ${target} runs in ${(cm.total_overs || 20) * 6} balls`;
+    const subtext = `${isSuperOver ? 'Super Over • ' : ''}Target ${target} | Need ${target} runs in ${effectiveOvers * 6} balls`;
 
     await conn.query(
       `UPDATE tournament_matches 
@@ -1954,6 +2005,196 @@ const startSecondInnings = async ({
     }
 
     return { success: true, message: '2nd innings started!', state };
+  });
+};
+
+/**
+ * 6b. Start Super Over (Optional when match is tied)
+ */
+const startSuperOver = async ({
+  matchPublicId,
+  battingTeamId: requestedBattingTeamId,
+  strikerId,
+  nonStrikerId,
+  bowlerId,
+  powerBallEnabled = false,
+  userId,
+  userRole
+}) => {
+  const matchInfo = await resolveMatchId(matchPublicId);
+  if (!matchInfo) throw { statusCode: 404, message: 'Match not found.' };
+
+  const isAuth = await checkScorerAuthorization(userId, userRole, matchInfo.id);
+  if (!isAuth) throw { statusCode: 403, message: 'Unauthorized' };
+
+  return await db.transaction(async (conn) => {
+    const [mRows] = await conn.query(
+      'SELECT team_a_id, team_b_id, status, winner_team_id, result_summary, sport_state, tournament_id FROM tournament_matches WHERE id = ?',
+      [matchInfo.id]
+    );
+    const m = mRows[0];
+    if (!m || m.status !== 'COMPLETED' || m.winner_team_id || !/TIED/i.test(m.result_summary || '')) {
+      throw { statusCode: 400, message: 'Super Over can only be started when a match is tied.' };
+    }
+
+    const prevState = typeof m.sport_state === 'string' ? JSON.parse(m.sport_state) : (m.sport_state || {});
+    const teamAId = Number(m.team_a_id);
+    const teamBId = Number(m.team_b_id);
+    const battingTeamId = requestedBattingTeamId
+      ? Number(requestedBattingTeamId)
+      : (Number(prevState.battingTeamId) === teamBId ? teamBId : teamAId);
+    const bowlingTeamId = battingTeamId === teamAId ? teamBId : teamAId;
+
+    const resolvePlayerId = async (rawVal, teamId) => {
+      const s = String(rawVal || '').trim();
+      if (!s) return null;
+      let memberRow = null;
+      if (/^\d+$/.test(s)) {
+        const num = parseInt(s, 10);
+        const [rows] = await conn.query(
+          `SELECT tm.id as member_id, tm.user_id, tm.player_name FROM team_members tm
+           WHERE tm.team_id = ? AND (tm.user_id = ? OR tm.id = ?)
+           ORDER BY (tm.user_id = ?) DESC LIMIT 1`,
+          [teamId, num, num, num]
+        );
+        if (rows && rows.length > 0) memberRow = rows[0];
+        else {
+          const [uRows] = await conn.query('SELECT id FROM users WHERE id = ? LIMIT 1', [num]);
+          return uRows && uRows.length > 0 ? Number(uRows[0].id) : null;
+        }
+      } else {
+        const [rows] = await conn.query(
+          `SELECT tm.id as member_id, tm.user_id, COALESCE(tm.player_name, u.full_name) as player_name
+           FROM team_members tm LEFT JOIN users u ON tm.user_id = u.id
+           WHERE tm.team_id = ? AND (tm.player_name = ? OR u.full_name = ?) LIMIT 1`,
+          [teamId, s, s]
+        );
+        if (rows && rows.length > 0) memberRow = rows[0];
+      }
+      if (!memberRow) return null;
+      if (memberRow.user_id) {
+        const [uCheck] = await conn.query('SELECT id FROM users WHERE id = ? LIMIT 1', [memberRow.user_id]);
+        if (uCheck && uCheck.length > 0) return Number(memberRow.user_id);
+      }
+      const playerName = (memberRow.player_name || s || 'Player').slice(0, 100);
+      const placeholderEmail = `roster-${memberRow.member_id}-${Date.now()}@player.local`;
+      const [uIns] = await conn.query(
+        `INSERT INTO users (full_name, email, password_hash, status) VALUES (?, ?, 'ROSTER_PLAYER_NO_LOGIN', 'ACTIVE')`,
+        [playerName, placeholderEmail]
+      );
+      const newUserId = Number(uIns.insertId);
+      await conn.query('UPDATE team_members SET user_id = ? WHERE id = ?', [newUserId, memberRow.member_id]);
+      return newUserId;
+    };
+
+    const resolvedStrikerId = await resolvePlayerId(strikerId, battingTeamId);
+    const resolvedNonStrikerId = await resolvePlayerId(nonStrikerId, battingTeamId);
+    const resolvedBowlerId = await resolvePlayerId(bowlerId, bowlingTeamId);
+    if (!resolvedStrikerId || !resolvedNonStrikerId || !resolvedBowlerId) {
+      throw { statusCode: 400, message: 'Please select opening striker, non-striker, and bowler for the Super Over.' };
+    }
+
+    const [maxInnRows] = await conn.query(
+      'SELECT COALESCE(MAX(innings_number), 2) AS max_inn FROM cricket_innings WHERE match_id = ?',
+      [matchInfo.id]
+    );
+    const nextInningsNumber = Number(maxInnRows?.[0]?.max_inn || 2) + 1;
+    const superOverNumber = Math.max(1, Math.ceil((nextInningsNumber - 2) / 2));
+
+    const [innResult] = await conn.query(
+      `INSERT INTO cricket_innings (match_id, innings_number, batting_team_id, bowling_team_id, total_runs, total_wickets, total_overs_bowled, is_completed)
+       VALUES (?, ?, ?, ?, 0, 0, 0.0, 0)`,
+      [matchInfo.id, nextInningsNumber, battingTeamId, bowlingTeamId]
+    );
+    const inningsId = innResult.insertId;
+
+    const [overResult] = await conn.query(
+      `INSERT INTO cricket_overs (innings_id, over_number, bowler_id, total_runs, wickets_in_over)
+       VALUES (?, 1, ?, 0, 0)`,
+      [inningsId, resolvedBowlerId]
+    );
+
+    await conn.query(
+      `UPDATE cricket_matches
+       SET current_innings_id = ?, target_runs = NULL, striker_id = ?, non_striker_id = ?, current_bowler_id = ?
+       WHERE match_id = ?`,
+      [inningsId, resolvedStrikerId, resolvedNonStrikerId, resolvedBowlerId, matchInfo.id]
+    );
+
+    const [strikerRows] = await conn.query('SELECT id, full_name FROM users WHERE id = ?', [resolvedStrikerId]);
+    const [nonStrikerRows] = await conn.query('SELECT id, full_name FROM users WHERE id = ?', [resolvedNonStrikerId]);
+    const [bowlerRows] = await conn.query('SELECT id, full_name FROM users WHERE id = ?', [resolvedBowlerId]);
+    const [batTeamRows] = await conn.query('SELECT name FROM teams WHERE id = ?', [battingTeamId]);
+
+    const striker = strikerRows[0];
+    const nonStriker = nonStrikerRows[0];
+    const bowler = bowlerRows[0];
+    const batTeam = batTeamRows[0];
+
+    const state = {
+      innings: nextInningsNumber,
+      isSuperOver: true,
+      superOverNumber,
+      superOverPhase: 1,
+      superOverPowerBallEnabled: Boolean(powerBallEnabled),
+      battingTeamId,
+      battingTeamName: batTeam?.name || 'Batting Team',
+      bowlingTeamId,
+      totalRuns: 0,
+      wickets: 0,
+      overs: 0.0,
+      legalBallsInOver: 0,
+      overNumber: 1,
+      currentOverId: overResult.insertId,
+      target: null,
+      striker: { id: striker.id, name: striker.full_name, runs: 0, balls: 0, fours: 0, sixes: 0, strikeRate: 0.0 },
+      nonStriker: { id: nonStriker.id, name: nonStriker.full_name, runs: 0, balls: 0, fours: 0, sixes: 0, strikeRate: 0.0 },
+      bowler: { id: bowler.id, name: bowler.full_name, overs: '0.0', maidens: 0, runs: 0, wickets: 0, economy: 0.0 },
+      currentOverBalls: [],
+      currentOverPowerBalls: [],
+      powerBallBonusTotal: 0,
+      powerBallPenaltyTotal: 0,
+      lastPowerBallEvent: null,
+      extras: { wide: 0, noBall: 0, bye: 0, legBye: 0, penalty: 0, total: 0 },
+      partnership: { runs: 0, balls: 0 },
+      crr: '0.00',
+      battersList: [
+        { id: striker.id, name: striker.full_name, runs: 0, balls: 0, fours: 0, sixes: 0, strikeRate: 0.0, isOut: false, dismissal: 'Not Out' },
+        { id: nonStriker.id, name: nonStriker.full_name, runs: 0, balls: 0, fours: 0, sixes: 0, strikeRate: 0.0, isOut: false, dismissal: 'Not Out' }
+      ],
+      bowlersList: [
+        { id: bowler.id, name: bowler.full_name, overs: '0.0', maidens: 0, runs: 0, wickets: 0, economy: 0.0 }
+      ],
+      fallOfWickets: []
+    };
+
+    const summary = '0/0 (0.0 ov)';
+    const subtext = `Super Over${superOverNumber > 1 ? ` #${superOverNumber}` : ''} • ${state.battingTeamName} Batting${powerBallEnabled ? ' • Power Ball ON' : ''}`;
+
+    await conn.query(
+      `UPDATE tournament_matches
+       SET status = 'LIVE',
+           winner_team_id = NULL,
+           result_summary = NULL,
+           live_score_summary = ?,
+           live_subtext = ?,
+           sport_state = ?
+       WHERE id = ?`,
+      [summary, subtext, JSON.stringify(state), matchInfo.id]
+    );
+
+    const io = getIO();
+    if (io) {
+      io.to(`match:${matchInfo.uuid}`).emit('match:inningsStarted', {
+        innings: nextInningsNumber,
+        isSuperOver: true,
+        state,
+        summary,
+        subtext
+      });
+    }
+
+    return { success: true, message: 'Super Over started!', state };
   });
 };
 
@@ -2035,6 +2276,7 @@ module.exports = {
   switchBowler,
   undoLastDelivery,
   startSecondInnings,
+  startSuperOver,
   completeMatch,
   getMatchAds
 };

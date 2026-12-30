@@ -13,12 +13,19 @@ let useSqlite = false;
 // Build MySQL pool config from env
 const mysqlConfig = {
   host: process.env.DB_HOST || 'localhost',
-  port: parseInt(process.env.DB_PORT || '3306'),
+  port: parseInt(process.env.DB_PORT || '3306', 10),
   user: process.env.DB_USER || 'root',
   password: process.env.DB_PASSWORD || '',
   database: process.env.DB_NAME || 'turf_sports_db',
   waitForConnections: true,
-  connectionLimit: 10
+  connectionLimit: parseInt(
+    process.env.DB_POOL_LIMIT || (process.env.NODE_ENV === 'production' ? '50' : '15'),
+    10
+  ),
+  queueLimit: 0,
+  enableKeepAlive: true,
+  keepAliveInitialDelay: 10000,
+  connectTimeout: 10000
 };
 
 function getMysqlPool() {
@@ -308,7 +315,7 @@ async function query(sql, params = []) {
                         error.code === 'ENOTFOUND' || error.code === 'ETIMEDOUT' ||
                         error.code === 'EACCES' || error.name === 'AggregateError' ||
                         (error.message && error.message.includes('connect'));
-    if (isConnError) {
+    if (isConnError && process.env.NODE_ENV !== 'production') {
       console.warn('⚠️ MySQL Unavailable:', error.message, '--> Switching to local SQLite engine.');
       useSqlite = true;
       return sqliteQuery(sql, params);

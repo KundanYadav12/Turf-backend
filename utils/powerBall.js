@@ -175,7 +175,7 @@ function getPowerBallInfo(config, overNumber, legalBallNumber, options = {}) {
     return baseDisabled;
   }
 
-  if (options.isSuperOver) {
+  if (options.isSuperOver && !options.superOverPowerBallEnabled) {
     return {
       ...baseDisabled,
       disabledReason: 'Power ball is disabled during a Super Over.'
@@ -214,7 +214,9 @@ function getPowerBallInfo(config, overNumber, legalBallNumber, options = {}) {
   const overNum = toWholeInt(overNumber, 0);
   const ballNum = toWholeInt(legalBallNumber, 0);
 
-  const inOverRange = overNum >= startOver && overNum <= effectiveEndOver;
+  const inOverRange = (options.isSuperOver && options.superOverPowerBallEnabled)
+    ? overNum === 1
+    : (overNum >= startOver && overNum <= effectiveEndOver);
   const inBallList = ballNumbers.includes(ballNum);
 
   if (!inOverRange || !inBallList) {
@@ -263,13 +265,14 @@ function calculatePowerBallBallOutcome({
   isWicket = false,
   wicketType = null,
   isSuperOver = false,
+  superOverPowerBallEnabled = false,
   matchOvers = null
 }) {
   const isLegalBall = !isWide && !isNoBall;
   const targetLegalBallNumber = isLegalBall ? legalBallsCompletedInOver + 1 : legalBallsCompletedInOver + 1;
 
   const info = isLegalBall
-    ? getPowerBallInfo(config, overNumber, targetLegalBallNumber, { isSuperOver, matchOvers })
+    ? getPowerBallInfo(config, overNumber, targetLegalBallNumber, { isSuperOver, superOverPowerBallEnabled, matchOvers })
     : { isPowerBall: false, multiplier: 1, penalty: 0, effectiveEndOver: 0, disabledReason: null };
 
   const batRuns = (isWide || isBye || isLegBye) ? 0 : Math.max(0, toWholeInt(runsOffBat, 0));

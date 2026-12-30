@@ -14,11 +14,27 @@ async function getCricketTournamentInsights(tournamentPublicId) {
   const tournament = await resolveTournamentStrict(tournamentPublicId);
 
   const matchRows = await db.query(
-    `SELECT id, uuid, status, sport_state, team_a_id, team_b_id
+    `SELECT id, uuid, match_date, status, sport_state, team_a_id, team_b_id
      FROM tournament_matches
      WHERE tournament_id = ?`,
     [tournament.id]
   );
+
+  const matchMetaMap = new Map();
+  const formatMatchDate = (d) => {
+    if (!d) return '';
+    try {
+      return new Date(d).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' });
+    } catch {
+      return String(d).slice(0, 10);
+    }
+  };
+  for (const mr of matchRows || []) {
+    matchMetaMap.set(Number(mr.id), {
+      uuid: mr.uuid,
+      date: formatMatchDate(mr.match_date)
+    });
+  }
 
   const matchIds = (matchRows || []).map((m) => m.id);
   const completedOrLiveCount = (matchRows || []).filter((m) =>
@@ -197,6 +213,7 @@ async function getCricketTournamentInsights(tournamentPublicId) {
     const batEntry = ensurePlayer(batMap, b.striker_id, b.batter_name, b.batting_team_name, b.batter_photo, {
       inningsSet: new Set(),
       dismissedSet: new Set(),
+      matchInnings: new Map(),
       runs: 0,
       balls: 0,
       fours: 0,
@@ -210,17 +227,42 @@ async function getCricketTournamentInsights(tournamentPublicId) {
       if (runsScored === 6) batEntry.sixes += 1;
       const innKey = `${b.innings_id}:${b.striker_id}`;
       batInningsRuns.set(innKey, (batInningsRuns.get(innKey) || 0) + runsScored);
+
+      if (!batEntry.matchInnings.has(b.innings_id)) {
+        const mm = matchMetaMap.get(Number(b.match_id)) || {};
+        batEntry.matchInnings.set(b.innings_id, {
+          inningsId: b.innings_id,
+          matchUuid: mm.uuid || '',
+          date: mm.date || '',
+          opponent: b.bowling_team_name || 'Opponent',
+          runs: 0,
+          balls: 0,
+          fours: 0,
+          sixes: 0,
+          notOut: true
+        });
+      }
+      const bm = batEntry.matchInnings.get(b.innings_id);
+      bm.runs += runsScored;
+      if (isLegal) bm.balls += 1;
+      if (runsScored === 4) bm.fours += 1;
+      if (runsScored === 6) bm.sixes += 1;
     }
 
     if (isWicket) {
       const disId = Number(b.dismissed_player_id || b.striker_id);
       const disEntry = disId ? batMap.get(disId) : null;
-      if (disEntry) disEntry.dismissedSet.add(b.innings_id);
+      if (disEntry) {
+        disEntry.dismissedSet.add(b.innings_id);
+        const disInn = disEntry.matchInnings.get(b.innings_id);
+        if (disInn) disInn.notOut = false;
+      }
     }
 
     // Bowler aggregation
     const bowlEntry = ensurePlayer(bowlMap, b.bowler_id, b.bowler_name, b.bowling_team_name, b.bowler_photo, {
       inningsSet: new Set(),
+      matchInnings: new Map(),
       balls: 0,
       runs: 0,
       wickets: 0,
@@ -228,13 +270,32 @@ async function getCricketTournamentInsights(tournamentPublicId) {
     });
     if (bowlEntry) {
       bowlEntry.inningsSet.add(b.innings_id);
-      if (!isBye && !isLegBye) {
-        bowlEntry.runs += runsScored + extraRuns;
+      if (!bowlEntry.matchInnings.has(b.innings_id)) {
+        const mm = matchMetaMap.get(Number(b.match_id)) || {};
+        bowlEntry.matchInnings.set(b.innings_id, {
+          inningsId: b.innings_id,
+          matchUuid: mm.uuid || '',
+          date: mm.date || '',
+          opponent: b.batting_team_name || 'Opponent',
+          balls: 0,
+          runs: 0,
+          wickets: 0
+        });
       }
-      if (isLegal) bowlEntry.balls += 1;
+      const bwm = bowlEntry.matchInnings.get(b.innings_id);
+      if (!isBye && !isLegBye) {
+        const conceded = isNoBall ? (runsScored + 1) : (runsScored + extraRuns);
+        bowlEntry.runs += conceded;
+        bwm.runs += conceded;
+      }
+      if (isLegal) {
+        bowlEntry.balls += 1;
+        bwm.balls += 1;
+      }
       const wType = String(b.wicket_type || '').toUpperCase();
       if (isWicket && !['RUN_OUT', 'RUN OUT', 'RETIRED_HURT', 'RETIRED_OUT', 'OBSTRUCTING_FIELD'].includes(wType)) {
         bowlEntry.wickets += 1;
+        bwm.wickets += 1;
       }
     }
 
@@ -243,14 +304,27 @@ async function getCricketTournamentInsights(tournamentPublicId) {
       const wType = String(b.wicket_type || '').toUpperCase();
       if (wType.includes('CAUGHT') || wType.includes('STUMP') || wType.includes('RUN')) {
         const fEntry = ensurePlayer(fieldMap, b.bowler_id, b.bowler_name, b.bowling_team_name, b.bowler_photo, {
+          matchInnings: new Map(),
           catches: 0,
           stumpings: 0,
           runOuts: 0
         });
         if (fEntry) {
-          if (wType.includes('CAUGHT')) fEntry.catches += 1;
-          else if (wType.includes('STUMP')) fEntry.stumpings += 1;
-          else fEntry.runOuts += 1;
+          if (!fEntry.matchInnings.has(b.match_id)) {
+            const mm = matchMetaMap.get(Number(b.match_id)) || {};
+            fEntry.matchInnings.set(b.match_id, {
+              matchUuid: mm.uuid || '',
+              date: mm.date || '',
+              opponent: b.batting_team_name || 'Opponent',
+              catches: 0,
+              stumpings: 0,
+              runOuts: 0
+            });
+          }
+          const fm = fEntry.matchInnings.get(b.match_id);
+          if (wType.includes('CAUGHT')) { fEntry.catches += 1; fm.catches += 1; }
+          else if (wType.includes('STUMP')) { fEntry.stumpings += 1; fm.stumpings += 1; }
+          else { fEntry.runOuts += 1; fm.runOuts += 1; }
         }
       }
     }
@@ -313,6 +387,20 @@ async function getCricketTournamentInsights(tournamentPublicId) {
       const outs = p.dismissedSet.size;
       const avg = outs > 0 ? (p.runs / outs).toFixed(2) : p.runs.toFixed(2);
       const sr = p.balls > 0 ? ((p.runs / p.balls) * 100).toFixed(2) : '0.00';
+      const innList = Array.from(p.matchInnings.values());
+      const hs = innList.reduce((max, m) => Math.max(max, m.runs), 0);
+      const notOuts = innList.filter((m) => m.notOut).length;
+      const fifties = innList.filter((m) => m.runs >= 50 && m.runs < 100).length;
+      const hundreds = innList.filter((m) => m.runs >= 100).length;
+      const matchHistory = innList.map((m) => ({
+        matchUuid: m.matchUuid,
+        date: m.date,
+        opponent: m.opponent,
+        runs: m.runs,
+        balls: m.balls,
+        notOut: m.notOut,
+        display: `${m.runs}(${m.balls})${m.notOut ? '*' : ''}`
+      }));
       return {
         playerId: p.playerId,
         name: p.name,
@@ -324,7 +412,12 @@ async function getCricketTournamentInsights(tournamentPublicId) {
         avg,
         sr,
         fours: p.fours,
-        sixes: p.sixes
+        sixes: p.sixes,
+        hs,
+        notOuts,
+        fifties,
+        hundreds,
+        matchHistory
       };
     })
     .sort((a, b) => b.runs - a.runs || parseFloat(b.sr) - parseFloat(a.sr));
@@ -333,6 +426,21 @@ async function getCricketTournamentInsights(tournamentPublicId) {
     .map((p) => {
       const econ = p.balls > 0 ? ((p.runs / p.balls) * 6).toFixed(2) : '0.00';
       const avg = p.wickets > 0 ? (p.runs / p.wickets).toFixed(2) : '0.00';
+      const innList = Array.from(p.matchInnings.values());
+      const best = innList.reduce(
+        (acc, m) => (m.wickets > acc.wickets || (m.wickets === acc.wickets && m.runs < acc.runs) ? m : acc),
+        { wickets: 0, runs: 999 }
+      );
+      const bestBowling = innList.length > 0 ? `${best.wickets}/${best.runs}` : '0/0';
+      const matchHistory = innList.map((m) => ({
+        matchUuid: m.matchUuid,
+        date: m.date,
+        opponent: m.opponent,
+        overs: formatOversFromBalls(m.balls),
+        runs: m.runs,
+        wickets: m.wickets,
+        display: `${m.wickets}/${m.runs} (${formatOversFromBalls(m.balls)})`
+      }));
       return {
         playerId: p.playerId,
         name: p.name,
@@ -344,7 +452,9 @@ async function getCricketTournamentInsights(tournamentPublicId) {
         runs: p.runs,
         maidens: p.maidens,
         econ,
-        avg
+        avg,
+        bestBowling,
+        matchHistory
       };
     })
     .sort((a, b) => b.wickets - a.wickets || parseFloat(a.econ) - parseFloat(b.econ));
@@ -358,13 +468,24 @@ async function getCricketTournamentInsights(tournamentPublicId) {
       catches: p.catches,
       stumpings: p.stumpings,
       runOuts: p.runOuts,
-      total: p.catches + p.stumpings + p.runOuts
+      total: p.catches + p.stumpings + p.runOuts,
+      matchHistory: Array.from(p.matchInnings.values()).map((m) => ({
+        matchUuid: m.matchUuid,
+        date: m.date,
+        opponent: m.opponent,
+        display: `${m.catches + m.stumpings + m.runOuts} (${[
+          m.catches ? `${m.catches}c` : '',
+          m.stumpings ? `${m.stumpings}st` : '',
+          m.runOuts ? `${m.runOuts}ro` : ''
+        ].filter(Boolean).join(', ')})`
+      }))
     }))
     .sort((a, b) => b.total - a.total || b.catches - a.catches);
 
   // MVP points: Runs*0.1 + Fours*0.2 + Sixes*0.4 + Wickets*2.5 + Catches*1.0
   const mvpMap = new Map();
   for (const b of batLeaderboard) {
+    const batPts = Number((b.runs * 0.1 + b.fours * 0.2 + b.sixes * 0.4).toFixed(2));
     mvpMap.set(b.playerId, {
       playerId: b.playerId,
       name: b.name,
@@ -373,7 +494,11 @@ async function getCricketTournamentInsights(tournamentPublicId) {
       runs: b.runs,
       wickets: 0,
       catches: 0,
-      points: Number((b.runs * 0.1 + b.fours * 0.2 + b.sixes * 0.4).toFixed(2))
+      batPoints: batPts,
+      bowlPoints: 0,
+      fieldPoints: 0,
+      points: batPts,
+      matchHistory: [...(b.matchHistory || []).map((m) => ({ ...m, display: `Bat: ${m.display}` }))]
     });
   }
   for (const w of bowlLeaderboard) {
@@ -385,17 +510,26 @@ async function getCricketTournamentInsights(tournamentPublicId) {
       runs: 0,
       wickets: 0,
       catches: 0,
-      points: 0
+      batPoints: 0,
+      bowlPoints: 0,
+      fieldPoints: 0,
+      points: 0,
+      matchHistory: []
     };
+    const bowlPts = Number((w.wickets * 2.5).toFixed(2));
     cur.wickets = w.wickets;
-    cur.points = Number((cur.points + w.wickets * 2.5).toFixed(2));
+    cur.bowlPoints = bowlPts;
+    cur.points = Number((cur.points + bowlPts).toFixed(2));
+    cur.matchHistory.push(...(w.matchHistory || []).map((m) => ({ ...m, display: `Bowl: ${m.display}` })));
     mvpMap.set(w.playerId, cur);
   }
   for (const f of fieldLeaderboard) {
     const cur = mvpMap.get(f.playerId);
     if (cur) {
+      const fldPts = Number((f.total * 1.0).toFixed(2));
       cur.catches = f.total;
-      cur.points = Number((cur.points + f.total * 1.0).toFixed(2));
+      cur.fieldPoints = fldPts;
+      cur.points = Number((cur.points + fldPts).toFixed(2));
     }
   }
   const mvpLeaderboard = Array.from(mvpMap.values()).sort((a, b) => b.points - a.points);
@@ -649,13 +783,179 @@ async function getCricketMatchSummary(matchPublicId) {
   }
 
   let inningsScorecards = [];
+  let teamsPayload = {
+    teamA: { name: m.team_a_name || 'Team A', players: [] },
+    teamB: { name: m.team_b_name || 'Team B', players: [] }
+  };
   try {
     const cricketScorerService = require('./cricketScorerService');
     const scorerState = await cricketScorerService.getScorerState(matchPublicId);
     inningsScorecards = scorerState?.inningsScorecards || [];
+    if (scorerState?.match?.teamA?.players) {
+      teamsPayload.teamA.players = scorerState.match.teamA.players;
+    }
+    if (scorerState?.match?.teamB?.players) {
+      teamsPayload.teamB.players = scorerState.match.teamB.players;
+    }
   } catch (e) {
     // Non-fatal fallback if scorer state is not initialized yet
   }
+
+  // Build Analysis (Manhattan, Worm, Run Rate, Run Breakdown Pie) & Commentary
+  const innById = new Map();
+  for (const inn of inningsRows || []) {
+    innById.set(Number(inn.id), inn);
+  }
+  const overNumById = new Map();
+  const overRowsAll = await db.query(
+    `SELECT co.id, co.over_number FROM cricket_overs co
+     JOIN cricket_innings ci ON co.innings_id = ci.id
+     WHERE ci.match_id = ?`,
+    [m.id]
+  );
+  for (const ov of overRowsAll || []) {
+    overNumById.set(Number(ov.id), Number(ov.over_number) || 1);
+  }
+
+  const innOverStats = new Map(); // inningsNumber -> Map(overNum -> { runs, wickets })
+  const innBreakdown = new Map(); // inningsNumber -> { inningsNumber, teamName, dots, ones, twos, threes, fours, sixes, extras }
+  const commentaryList = [];
+  const innLegalRunningCount = new Map();
+
+  for (const b of ballRows || []) {
+    const inn = innById.get(Number(b.innings_id));
+    const innNum = Number(inn?.innings_number || 1);
+    const overNum = overNumById.get(Number(b.over_id)) || 1;
+    const runs = Number(b.runs_scored) || 0;
+    const extra = Number(b.extra_runs) || 0;
+    const isLegal = !b.is_wide && !b.is_no_ball;
+    const isWicket = Boolean(b.is_wicket);
+
+    if (!innOverStats.has(innNum)) innOverStats.set(innNum, new Map());
+    const om = innOverStats.get(innNum);
+    if (!om.has(overNum)) om.set(overNum, { runs: 0, wickets: 0 });
+    const oEntry = om.get(overNum);
+    oEntry.runs += runs + extra;
+    if (isWicket) oEntry.wickets += 1;
+
+    if (!innBreakdown.has(innNum)) {
+      innBreakdown.set(innNum, {
+        inningsNumber: innNum,
+        teamName: inn?.batting_team_name || `Innings ${innNum}`,
+        dots: 0,
+        ones: 0,
+        twos: 0,
+        threes: 0,
+        fours: 0,
+        sixes: 0,
+        extras: 0
+      });
+    }
+    const brk = innBreakdown.get(innNum);
+    if (extra > 0) brk.extras += extra;
+    if (runs === 0 && extra === 0) brk.dots += 1;
+    else if (runs === 1) brk.ones += 1;
+    else if (runs === 2) brk.twos += 1;
+    else if (runs === 3) brk.threes += 1;
+    else if (runs === 4) brk.fours += 1;
+    else if (runs === 6) brk.sixes += 1;
+
+    const prevLeg = innLegalRunningCount.get(innNum) || 0;
+    const curLeg = prevLeg + (isLegal ? 1 : 0);
+    innLegalRunningCount.set(innNum, curLeg);
+    const ballInOv = isLegal ? ((curLeg - 1) % 6) + 1 : (prevLeg % 6) + 1;
+    const ovDisplay = `${Math.max(0, overNum - 1)}.${ballInOv}`;
+    const badge = isWicket
+      ? 'W'
+      : b.is_wide
+      ? 'WD'
+      : b.is_no_ball
+      ? 'NB'
+      : b.is_bye
+      ? `${extra}B`
+      : b.is_leg_bye
+      ? `${extra}LB`
+      : String(runs);
+
+    commentaryList.push({
+      id: b.id,
+      inningsNumber: innNum,
+      teamName: inn?.batting_team_name || `Innings ${innNum}`,
+      overBall: ovDisplay,
+      badge,
+      runs: runs + extra,
+      isWicket,
+      isWide: Boolean(b.is_wide),
+      isNoBall: Boolean(b.is_no_ball),
+      text: b.commentary || `${b.bowler_name || 'Bowler'} to ${b.batter_name || 'Batter'}: ${runs + extra} run(s)`
+    });
+  }
+
+  let maxOverNum = 0;
+  for (const om of innOverStats.values()) {
+    for (const ov of om.keys()) {
+      if (ov > maxOverNum) maxOverNum = ov;
+    }
+  }
+  const analysisOvers = [];
+  let cum1 = 0;
+  let cum2 = 0;
+  const om1 = innOverStats.get(1) || new Map();
+  const om2 = innOverStats.get(2) || new Map();
+  for (let ov = 1; ov <= maxOverNum; ov++) {
+    const d1 = om1.get(ov);
+    const d2 = om2.get(ov);
+    if (d1) cum1 += d1.runs;
+    if (d2) cum2 += d2.runs;
+    analysisOvers.push({
+      over: ov,
+      team1Runs: d1 ? d1.runs : null,
+      team1Wickets: d1 ? d1.wickets : 0,
+      team1CumRuns: d1 ? cum1 : null,
+      team1RunRate: d1 ? Number((cum1 / ov).toFixed(2)) : null,
+      team2Runs: d2 ? d2.runs : null,
+      team2Wickets: d2 ? d2.wickets : 0,
+      team2CumRuns: d2 ? cum2 : null,
+      team2RunRate: d2 ? Number((cum2 / ov).toFixed(2)) : null
+    });
+  }
+
+  // Match MVP ranking
+  const matchMvpMap = new Map();
+  for (const b of batMap.values()) {
+    const batPts = Number((b.runs * 0.1 + b.fours * 0.2 + b.sixes * 0.4).toFixed(3));
+    matchMvpMap.set(b.playerId, {
+      playerId: b.playerId,
+      name: b.name,
+      teamName: b.teamName,
+      batPoints: batPts,
+      bowlPoints: 0,
+      fieldPoints: 0,
+      points: batPts
+    });
+  }
+  for (const bw of bowlMap.values()) {
+    const cur = matchMvpMap.get(bw.playerId) || {
+      playerId: bw.playerId,
+      name: bw.name,
+      teamName: bw.teamName,
+      batPoints: 0,
+      bowlPoints: 0,
+      fieldPoints: 0,
+      points: 0
+    };
+    const bowlPts = Number((bw.wickets * 1.2 + Math.max(0, 6 - (bw.balls > 0 ? (bw.runs / bw.balls) * 6 : 6)) * 0.15).toFixed(3));
+    cur.bowlPoints = bowlPts;
+    cur.points = Number((cur.points + bowlPts).toFixed(3));
+    matchMvpMap.set(bw.playerId, cur);
+  }
+  const matchMvp = Array.from(matchMvpMap.values()).sort((a, b) => b.points - a.points);
+
+  const heroes = {
+    playerOfMatch,
+    bestBatter: batters[0] || null,
+    bestBowler: bowlers[0] || null
+  };
 
   return {
     match: {
@@ -696,6 +996,16 @@ async function getCricketMatchSummary(matchPublicId) {
       bowlers
     },
     inningsScorecards,
+    analysis: {
+      team1Name: inningsRows?.[0]?.batting_team_name || m.team_a_name || 'Team 1',
+      team2Name: inningsRows?.[1]?.batting_team_name || m.team_b_name || 'Team 2',
+      overs: analysisOvers,
+      runBreakdown: Array.from(innBreakdown.values())
+    },
+    heroes,
+    mvp: matchMvp,
+    teams: teamsPayload,
+    commentary: commentaryList.reverse(),
     matchNotes
   };
 }
