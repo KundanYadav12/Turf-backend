@@ -805,8 +805,8 @@ function broadcastSignageEvent(eventName, data, tournamentPublicId = null) {
   if (!ioInstance) return;
   if (tournamentPublicId) {
     ioInstance.to(`tournament:${tournamentPublicId}`).emit(eventName, data);
-  } else {
-    ioInstance.emit(eventName, data);
+  } else if (data?.matchId || data?.public_id) {
+    ioInstance.to(`match:${data.matchId || data.public_id}`).emit(eventName, data);
   }
 }
 
